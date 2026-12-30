@@ -178,10 +178,6 @@ def _plan_dense_prefill(
     if overlap.enable_single_batch_overlap or overlap.enable_two_batch_overlap:
         return None
 
-    quant_mode = dispatcher.resolve_allgather_quant_mode()
-    if quant_mode not in (-1, INT8_QUANT_MODE):
-        return None
-
     # Leave unknown layouts to ordinary dispatch so pre-dispatch hooks run before row exchange.
     row_sizes = dispatcher.peek_allgather_row_sizes(
         hidden_states.shape[0], dispatcher.tp_group
@@ -195,6 +191,10 @@ def _plan_dense_prefill(
         stride <= _MIN_MICROBATCH_TOKENS
         or sum(row_sizes) * 2 <= len(row_sizes) * stride
     ):
+        return None
+
+    quant_mode = dispatcher.resolve_allgather_quant_mode()
+    if quant_mode not in (-1, INT8_QUANT_MODE):
         return None
 
     if not _is_group_sdma_eligible(dispatcher, hidden_states.device):
@@ -604,7 +604,7 @@ def try_allgather_microbatch_forward(
     local_ok = (
         _check_local_dynamic_ok(moe.experts, dispatcher, hidden_states, row_sizes)
         and not _has_module_hooks(moe.topk)
-        and not (isinstance(moe.gate, torch.nn.Module) and _has_module_hooks(moe.gate))
+        and not _has_module_hooks(moe.gate)
     )
     if not _all_ranks_agree(local_ok, dispatcher, hidden_states.device):
         return _fallback_deepep(
