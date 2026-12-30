@@ -566,6 +566,42 @@ class AscendOpsDispatcher(BaseDispatcher):
 
     # Prefill: AllGather
 
+    def resolve_allgather_quant_mode(self) -> int:
+        return self._quant_mode("routing", "low_latency")
+
+    def resolve_allgather_row_sizes(
+        self, local_rows: int, device: torch.device
+    ) -> list[int]:
+        return self._resolve_allgather_row_sizes(local_rows, self.tp_group, device)
+
+    def make_allgather_dispatch_output(
+        self,
+        *,
+        hidden_states: torch.Tensor,
+        hidden_states_scale: Optional[torch.Tensor],
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        row_sizes: list[int],
+        input_dtype: torch.dtype,
+        quant_mode: int,
+    ) -> AscendOpsDispatchOutput:
+        state = _AllGatherState(
+            group=self.tp_group,
+            row_sizes=row_sizes,
+            input_dtype=input_dtype,
+        )
+        return AscendOpsDispatchOutput(
+            hidden_states=hidden_states,
+            hidden_states_scale=hidden_states_scale,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            expert_tokens=None,
+            group_list_type=1,
+            exec_mode="allgather",
+            quant_mode=quant_mode,
+            forward_state=state,
+        )
+
     @staticmethod
     def _allgather_row_sizes(local_rows: int, group, device) -> list[int]:
         """Exchange the actual token rows contributed by every TP rank."""

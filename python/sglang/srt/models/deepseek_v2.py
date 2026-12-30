@@ -1319,11 +1319,19 @@ class DeepseekV2MoE(nn.Module):
                 )
         else:
             if _is_npu and self.moe_a2a_backend.is_ascend_ops():
+                from sglang.srt.hardware_backend.npu.moe.allgather_microbatch import (
+                    try_allgather_microbatch_forward,
+                )
                 from sglang.srt.hardware_backend.npu.moe.mega_moe_shared import (
                     try_mega_moe_forward,
                 )
 
                 output = try_mega_moe_forward(self, hidden_states, forward_batch)
+                if output is not None:
+                    return output
+                output = try_allgather_microbatch_forward(
+                    self, hidden_states, forward_batch
+                )
                 if output is not None:
                     return output
             return self.forward_deepep(
