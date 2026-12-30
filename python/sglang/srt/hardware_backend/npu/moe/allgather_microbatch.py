@@ -41,7 +41,7 @@ from sglang.srt.runtime_context import get_context, get_exec, get_resources
 
 logger = logging.getLogger(__name__)
 
-# Measured A2 threshold and chunk bounds.
+# Min stride to consider splitting (crossover is workload-dependent) and chunk bounds.
 _MIN_MICROBATCH_TOKENS = 2048
 _TARGET_CHUNK_TOKENS = 4096
 _MAX_MICROBATCH_CHUNKS = 4
