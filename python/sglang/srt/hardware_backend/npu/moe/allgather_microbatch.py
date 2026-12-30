@@ -8,6 +8,7 @@ with explicit event-based lifetime management.
 from __future__ import annotations
 
 import functools
+import logging
 import os
 from contextvars import ContextVar
 from typing import Any, Callable, Optional
@@ -32,12 +33,9 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
-from sglang.srt.runtime_context import (
-    get_context,
-    get_exec,
-    get_forward,
-    get_resources,
-)
+from sglang.srt.runtime_context import get_context, get_exec, get_resources
+
+logger = logging.getLogger(__name__)
 
 # Measured A2 threshold and chunk bounds.
 _MIN_MICROBATCH_TOKENS = 2048
@@ -47,6 +45,7 @@ _AIV_HCCL_MODES = frozenset(("AIV", "AIV_ONLY"))
 
 _COMM_STREAM_PREFIX = "npu_allgather_microbatch_comm"
 _PREV_RS_BUFFER_KEY = "npu_allgather_microbatch_prev_rs"
+_SDMA_ELIGIBLE_BUFFER_KEY = "npu_allgather_microbatch_sdma_eligible"
 
 
 class _MicrobatchPlan(msgspec.Struct, frozen=True):
@@ -56,25 +55,16 @@ class _MicrobatchPlan(msgspec.Struct, frozen=True):
     quant_mode: int
 
 
-class _DeferredShared:
-    __slots__ = ("shared_fn", "shared_out", "ran")
-
-    def __init__(
-        self, shared_fn: Optional[Callable[[], Optional[torch.Tensor]]]
-    ) -> None:
-        self.shared_fn = shared_fn
-        self.shared_out: Optional[torch.Tensor] = None
-        self.ran = False
-
-    def run(self) -> Optional[torch.Tensor]:
-        self.ran = True
-        if self.shared_fn is not None:
-            self.shared_out = self.shared_fn()
-        return self.shared_out
+class _PendingMicrobatch(msgspec.Struct):
+    owner_layer: Any
+    plan: _MicrobatchPlan
+    shared_fn: Optional[Callable[[], Optional[torch.Tensor]]]
+    consumed: bool = False
+    shared_out: Optional[torch.Tensor] = None
 
 
-_DEFERRED_SHARED: ContextVar[Optional[_DeferredShared]] = ContextVar(
-    "npu_allgather_microbatch_shared", default=None
+_PENDING_MICROBATCH: ContextVar[Optional[_PendingMicrobatch]] = ContextVar(
+    "npu_allgather_microbatch_pending", default=None
 )
 
 
@@ -102,7 +92,7 @@ def _all_ranks_agree(
     """Confirm every TP rank agrees on entering the microbatch collective path."""
     coordinator = dispatcher.tp_coordinator
     if isinstance(coordinator, GroupCoordinator) and coordinator.cpu_group is not None:
-        flag = torch.tensor([1 if local_ok else 0], dtype=torch.int32)
+        flag = torch.tensor([1 if local_ok else 0], dtype=torch.int32, device="cpu")
         dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=coordinator.cpu_group)
         return int(flag.item()) == 1
     flag = torch.tensor([1 if local_ok else 0], dtype=torch.int32, device=device)
@@ -110,26 +100,19 @@ def _all_ranks_agree(
     return int(flag.item()) == 1
 
 
-def _is_dispatcher_eligible(
+def _is_group_sdma_eligible(
     dispatcher: AscendOpsDispatcher, device: torch.device
 ) -> bool:
-    """Cache device-scoped A2/AllGather/SDMA eligibility once per dispatcher."""
-    device_idx = _device_index(device)
-    cached = dispatcher._allgather_microbatch_eligible
-    if cached is not None and cached[0] == device_idx:
-        return cached[1]
-
-    if (
-        dispatcher.moe_ascend_ops_config.prefill != "allgather"
-        or dispatcher.ep_size < 2
-        or not is_npu_a2()
-    ):
-        dispatcher._allgather_microbatch_eligible = (device_idx, False)
-        return False
-
-    non_aiv = os.environ.get("HCCL_OP_EXPANSION_MODE", "") not in _AIV_HCCL_MODES
-    eligible = _all_ranks_agree(non_aiv, dispatcher, device)
-    dispatcher._allgather_microbatch_eligible = (device_idx, eligible)
+    """Cache TP-group SDMA (non-AIV) agreement once per (tp_group, device)."""
+    cache: dict[tuple[int, int], bool] = get_context().get_buffer(
+        _SDMA_ELIGIBLE_BUFFER_KEY, dict
+    )
+    key = (id(dispatcher.tp_group), _device_index(device))
+    eligible = cache.get(key)
+    if eligible is None:
+        non_aiv = os.environ.get("HCCL_OP_EXPANSION_MODE", "") not in _AIV_HCCL_MODES
+        eligible = _all_ranks_agree(non_aiv, dispatcher, device)
+        cache[key] = eligible
     return eligible
 
 
@@ -145,9 +128,11 @@ def _has_active_hooks(dispatcher: AscendOpsDispatcher) -> bool:
     )
 
 
-def _can_enter_prefill_planner(
-    layer, device: torch.device
-) -> Optional[tuple[AscendOpsDispatcher, int]]:
+def _plan_dense_prefill(
+    layer,
+    hidden_states: torch.Tensor,
+) -> Optional[tuple[AscendOpsDispatcher, _MicrobatchPlan, list[int]]]:
+    """Run all zero-collective local and batch-metadata gates before any vote."""
     if (
         not get_is_extend_in_batch()
         or torch.npu.is_current_stream_capturing()
@@ -160,9 +145,12 @@ def _can_enter_prefill_planner(
     dispatcher = layer.dispatcher
     if (
         not isinstance(dispatcher, AscendOpsDispatcher)
-        or not _is_dispatcher_eligible(dispatcher, device)
+        or dispatcher.moe_ascend_ops_config.prefill != "allgather"
+        or dispatcher.ep_size < 2
+        or not is_npu_a2()
         or layer._dwdp_bound
         or layer._has_fused_shared
+        or layer._use_ascend_fuseep
         or layer.reduce_results
         or layer.runner is None
         or layer.runner.fused_func is not None
@@ -179,16 +167,21 @@ def _can_enter_prefill_planner(
     quant_mode = dispatcher.resolve_allgather_quant_mode()
     if quant_mode not in (-1, INT8_QUANT_MODE):
         return None
-    return dispatcher, quant_mode
 
+    # Leave unknown layouts to ordinary dispatch so pre-dispatch hooks run before row exchange.
+    row_sizes = dispatcher.peek_allgather_row_sizes(hidden_states.shape[0])
+    if row_sizes is None:
+        return None
 
-def _build_plan(row_sizes: list[int], quant_mode: int) -> Optional[_MicrobatchPlan]:
     stride = max(row_sizes)
     # Require >50% token fill so sparse DP batches keep baseline row compaction.
     if (
         stride <= _MIN_MICROBATCH_TOKENS
         or sum(row_sizes) * 2 <= len(row_sizes) * stride
     ):
+        return None
+
+    if not _is_group_sdma_eligible(dispatcher, hidden_states.device):
         return None
 
     k_chunks = max(
@@ -199,11 +192,33 @@ def _build_plan(row_sizes: list[int], quant_mode: int) -> Optional[_MicrobatchPl
         ),
     )
     q_len = (stride + k_chunks - 1) // k_chunks
-    return _MicrobatchPlan(
+    plan = _MicrobatchPlan(
         world_size=len(row_sizes),
         k_chunks=k_chunks,
         q_len=q_len,
         quant_mode=quant_mode,
+    )
+    return dispatcher, plan, row_sizes
+
+
+def _check_local_dynamic_ok(
+    layer,
+    dispatcher: AscendOpsDispatcher,
+    hidden_states: torch.Tensor,
+    row_sizes: list[int],
+    *,
+    pre_quant_input: Optional[tuple] = None,
+    topk_output: Optional[TopKOutput] = None,
+) -> bool:
+    return (
+        pre_quant_input is None
+        and row_sizes[dist.get_rank(dispatcher.tp_group)] == hidden_states.shape[0]
+        and hidden_states.dtype in (torch.bfloat16, torch.float16)
+        and hidden_states.shape[-1] == dispatcher.hidden_size
+        and not layer.runner.lora_enabled
+        and dispatcher.overlap_args is None
+        and not _has_active_hooks(dispatcher)
+        and (topk_output is None or TopKOutputChecker.format_is_standard(topk_output))
     )
 
 
@@ -334,13 +349,13 @@ def _execute_microbatch_pipeline(
     prev_events = _get_prev_rs_events()
     prev_rs = prev_events.pop(device_idx, None)
     if prev_rs is not None:
-        # Cap cross-stream ProcessGroupHCCL retention to one in-flight MoE layer.
+        # Cap cross-stream ProcessGroupHCCL reserved HBM to one in-flight MoE layer.
         prev_rs.synchronize()
 
     main_s = torch.npu.current_stream(device)
     comm_s = _get_comm_stream(device)
 
-    # Pin cross-stream tensors in outer lists until consumer events complete;
+    # Keep cross-stream references alive until consumer waits are enqueued on main_s;
     # avoid record_stream(), which stalls NPUCachingAllocator under expandable_segments.
     q_list: list[Optional[torch.Tensor]] = [None] * k_chunks
     pack_list: list[Optional[torch.Tensor]] = [None] * k_chunks
@@ -433,12 +448,18 @@ def _execute_microbatch_pipeline(
         main_s.wait_event(ev_rs[-1])
         prev_events[device_idx] = ev_rs[-1]
         routed_full.clear()
-    except BaseException:
+    except BaseException as exc:
         prev_events.pop(device_idx, None)
         try:
             main_s.wait_stream(comm_s)
-        except Exception:
-            pass
+        except Exception as join_err:
+            logger.warning(
+                "Failed to join AllGather microbatch comm stream during unwind: %s",
+                join_err,
+            )
+            exc.add_note(
+                f"Secondary failure joining comm_s during unwind: {join_err!r}"
+            )
         raise
 
     return routed_buf[:local_n].to(input_dtype)
@@ -450,57 +471,66 @@ def try_run_allgather_microbatch(
     topk_output: TopKOutput,
     *,
     pre_quant_input: Optional[tuple] = None,
-) -> tuple[Optional[torch.Tensor], Optional[list[int]]]:
-    """Run A2 AllGather SDMA microbatch MoE for FusedMoE, or return (None, row_sizes)."""
+) -> Optional[torch.Tensor]:
+    """Run A2 AllGather SDMA microbatch MoE for FusedMoE, or return None to fall back."""
     if torch.compiler.is_compiling():
-        return None, None
+        return None
 
-    device = hidden_states.device
-    planner_ctx = _can_enter_prefill_planner(layer, device)
-    if planner_ctx is None:
-        return None, None
-    dispatcher, quant_mode = planner_ctx
+    pending = _PENDING_MICROBATCH.get()
+    if pending is not None and pending.owner_layer is layer and not pending.consumed:
+        # Consume once before execution so hooks invoking nested MoE calls cannot steal it.
+        pending.consumed = True
+        fn = pending.shared_fn
+        pending.shared_fn = None
 
-    had_cached_rows = get_forward().ascend_allgather_row_sizes is not None
-    row_sizes = dispatcher.resolve_allgather_row_sizes(hidden_states.shape[0], device)
-    fallback_rows = None if had_cached_rows else row_sizes
+        def _run_shared_once() -> Optional[torch.Tensor]:
+            if fn is not None:
+                pending.shared_out = fn()
+            return pending.shared_out
 
-    plan = _build_plan(row_sizes, quant_mode)
-    if plan is None:
-        return None, fallback_rows
+        topk_weights, topk_ids, _ = topk_output
+        return _execute_microbatch_pipeline(
+            layer=layer,
+            dispatcher=layer.dispatcher,
+            plan=pending.plan,
+            hidden_states=hidden_states,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            shared_fn=_run_shared_once if fn is not None else None,
+        )
 
-    local_ok = (
-        pre_quant_input is None
-        and hidden_states.dtype in (torch.bfloat16, torch.float16)
-        and hidden_states.shape[-1] == dispatcher.hidden_size
-        and not layer.runner.lora_enabled
-        and dispatcher.overlap_args is None
-        and not _has_active_hooks(dispatcher)
-        and TopKOutputChecker.format_is_standard(topk_output)
+    planned = _plan_dense_prefill(layer, hidden_states)
+    if planned is None:
+        return None
+    dispatcher, plan, row_sizes = planned
+
+    local_ok = _check_local_dynamic_ok(
+        layer,
+        dispatcher,
+        hidden_states,
+        row_sizes,
+        pre_quant_input=pre_quant_input,
+        topk_output=topk_output,
     )
-    if not _all_ranks_agree(local_ok, dispatcher, device):
-        return None, fallback_rows
+    if not _all_ranks_agree(local_ok, dispatcher, hidden_states.device):
+        return None
 
-    deferred = _DEFERRED_SHARED.get()
     topk_weights, topk_ids, _ = topk_output
-    routed_out = _execute_microbatch_pipeline(
+    return _execute_microbatch_pipeline(
         layer=layer,
         dispatcher=dispatcher,
         plan=plan,
         hidden_states=hidden_states,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
-        shared_fn=deferred.run if deferred is not None else None,
+        shared_fn=None,
     )
-    return routed_out, None
 
 
 def try_allgather_microbatch_forward(
     moe,
     hidden_states: torch.Tensor,
     forward_batch,
-    *,
-    input_ids_global: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
     """Run A2 AllGather SDMA microbatch MoE via moe.experts(...) with tail shared overlap."""
     if torch.compiler.is_compiling():
@@ -517,19 +547,10 @@ def try_allgather_microbatch_forward(
     ):
         return None
 
-    device = hidden_states.device
-    planner_ctx = _can_enter_prefill_planner(moe.experts, device)
-    if planner_ctx is None:
+    planned = _plan_dense_prefill(moe.experts, hidden_states)
+    if planned is None:
         return None
-    dispatcher, quant_mode = planner_ctx
-
-    row_sizes = dispatcher.resolve_allgather_row_sizes(hidden_states.shape[0], device)
-    if _build_plan(row_sizes, quant_mode) is None:
-        # Reuse the resolved row_sizes on fallback so forward_deepep never re-gathers them.
-        with get_forward().scoped(ascend_allgather_row_sizes=row_sizes):
-            return moe.forward_deepep(
-                hidden_states, forward_batch, input_ids_global=input_ids_global
-            )
+    dispatcher, plan, row_sizes = planned
 
     if hidden_states.shape[0] > 0:
         router_logits = moe.gate(hidden_states, forward_batch=forward_batch)
@@ -538,33 +559,41 @@ def try_allgather_microbatch_forward(
             moe._forward_shared_experts, hidden_states
         )
     else:
-        topk_output = moe.topk.empty_topk_output(device)
+        topk_output = moe.topk.empty_topk_output(hidden_states.device)
         shared_fn = None
 
-    deferred = _DeferredShared(shared_fn)
-    token = _DEFERRED_SHARED.set(deferred)
+    # Vote before entering moe.experts(...) so a mutating hook veto falls back to
+    # forward_deepep in its original order (shared experts see the untouched input).
+    local_ok = _check_local_dynamic_ok(
+        moe.experts,
+        dispatcher,
+        hidden_states,
+        row_sizes,
+        topk_output=topk_output,
+    )
+    if not _all_ranks_agree(local_ok, dispatcher, hidden_states.device):
+        return None
+
+    pending = _PendingMicrobatch(
+        owner_layer=moe.experts,
+        plan=plan,
+        shared_fn=shared_fn,
+    )
+    token = _PENDING_MICROBATCH.set(pending)
     try:
         # Call moe.experts(...) intact so nn.Module forward hooks and weight offloaders run.
-        with get_forward().scoped(ascend_allgather_row_sizes=row_sizes):
-            routed_out = moe.experts(
-                hidden_states=hidden_states,
-                topk_output=topk_output,
-            )
+        routed_out = moe.experts(
+            hidden_states=hidden_states,
+            topk_output=topk_output,
+        )
     finally:
-        _DEFERRED_SHARED.reset(token)
-
-    if deferred.ran:
-        shared_out = deferred.shared_out
-    elif shared_fn is not None:
-        shared_out = shared_fn()
-    else:
-        shared_out = None
+        _PENDING_MICROBATCH.reset(token)
 
     from sglang.srt.models.deepseek_v2 import _scale_routed_and_add_shared
 
     return _scale_routed_and_add_shared(
         routed_out,
-        shared_out,
+        pending.shared_out,
         routed_scaling_factor=moe.routed_scaling_factor,
         fused_in_topk=moe.routed_scaling_factor_fused_in_topk,
     )

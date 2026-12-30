@@ -84,7 +84,6 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 from sglang.srt.model_loader.weight_utils import narrow_padded_param_and_loaded_weight
 from sglang.srt.runtime_context import (
     get_exec,
-    get_forward,
     get_global_dwdp_manager,
     get_parallel,
     get_server_args,
@@ -2079,7 +2078,6 @@ class FusedMoE(torch.nn.Module):
         origin_hidden_states_dim = hidden_states.shape[-1]
         assert self.quant_method is not None
 
-        fallback_row_sizes = None
         if (
             _is_npu
             and isinstance(self.dispatcher, AscendOpsDispatcher)
@@ -2089,7 +2087,7 @@ class FusedMoE(torch.nn.Module):
                 try_run_allgather_microbatch,
             )
 
-            final_hidden_states, fallback_row_sizes = try_run_allgather_microbatch(
+            final_hidden_states = try_run_allgather_microbatch(
                 self, hidden_states, topk_output, pre_quant_input=pre_quant_input
             )
             if final_hidden_states is not None:
@@ -2099,15 +2097,9 @@ class FusedMoE(torch.nn.Module):
             dwdp_mgr = get_global_dwdp_manager()
             dwdp_mgr.wait_prefetch(self.layer_id)
 
-        if fallback_row_sizes is not None:
-            with get_forward().scoped(ascend_allgather_row_sizes=fallback_row_sizes):
-                dispatch_output = self._dispatch_with_pre_quant(
-                    hidden_states, topk_output, pre_quant_input
-                )
-        else:
-            dispatch_output = self._dispatch_with_pre_quant(
-                hidden_states, topk_output, pre_quant_input
-            )
+        dispatch_output = self._dispatch_with_pre_quant(
+            hidden_states, topk_output, pre_quant_input
+        )
 
         combine_input = self.run_moe_core(
             dispatch_output=dispatch_output,

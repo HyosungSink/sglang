@@ -177,7 +177,6 @@ class AscendOpsDispatcher(BaseDispatcher):
         self.ep_group = self.ep_coordinator.device_group
         self.ep_size = self.ep_coordinator.world_size
         self.ep_rank = self.ep_coordinator.rank_in_group
-        self._allgather_microbatch_eligible: Optional[tuple[int, bool]] = None
         self.num_experts = moe_runner_config.num_experts
         self.num_local_experts = moe_runner_config.num_local_experts
         self.copy_expert_num = 0
@@ -571,10 +570,29 @@ class AscendOpsDispatcher(BaseDispatcher):
     def resolve_allgather_quant_mode(self) -> int:
         return self._quant_mode("routing", "low_latency")
 
-    def resolve_allgather_row_sizes(
-        self, local_rows: int, device: torch.device
-    ) -> list[int]:
-        return self._resolve_allgather_row_sizes(local_rows, self.tp_group, device)
+    def peek_allgather_row_sizes(
+        self, local_rows: int, group: Any = None
+    ) -> Optional[list[int]]:
+        """Return batch-derived TP row counts without issuing a collective, or None."""
+        target_group = self.tp_group if group is None else group
+        forward = get_forward()
+        row_sizes = forward.ascend_allgather_row_sizes
+        if row_sizes is None:
+            batch = forward.forward_batch
+            if batch is not None:
+                row_sizes = ascend_allgather_row_sizes_for_batch(
+                    batch,
+                    use_cp=is_cp_active(batch),
+                    use_tp_attn_a2a_scatter=forward.moe_input_attn_tp_sliced,
+                )
+        if row_sizes is None and is_in_prefill_graph_scope():
+            # A captured segment cannot read the group's counts back from the
+            # device. Capture gives every rank the same per-rank row count, so
+            # the local count stands for the whole group.
+            row_sizes = [local_rows] * dist.get_world_size(target_group)
+        if row_sizes is None or len(row_sizes) != dist.get_world_size(target_group):
+            return None
+        return row_sizes
 
     def make_allgather_dispatch_output(
         self,
@@ -616,24 +634,10 @@ class AscendOpsDispatcher(BaseDispatcher):
         return [int(rows.item()) for rows in gathered_rows]
 
     def _resolve_allgather_row_sizes(self, local_rows: int, group, device) -> list[int]:
-        forward = get_forward()
-        row_sizes = forward.ascend_allgather_row_sizes
-        if row_sizes is None:
-            batch = forward.forward_batch
-            if batch is not None:
-                row_sizes = ascend_allgather_row_sizes_for_batch(
-                    batch,
-                    use_cp=is_cp_active(batch),
-                    use_tp_attn_a2a_scatter=forward.moe_input_attn_tp_sliced,
-                )
-        if row_sizes is None and is_in_prefill_graph_scope():
-            # A captured segment cannot read the group's counts back from the
-            # device. Capture gives every rank the same per-rank row count, so
-            # the local count stands for the whole group.
-            row_sizes = [local_rows] * dist.get_world_size(group)
         # Use the same branch on every rank. A local mismatch is an invariant
         # violation, so it cannot switch this rank to a different collective.
-        if row_sizes is None or len(row_sizes) != dist.get_world_size(group):
+        row_sizes = self.peek_allgather_row_sizes(local_rows, group)
+        if row_sizes is None:
             return self._allgather_row_sizes(local_rows, group, device)
         rank = dist.get_rank(group)
         if row_sizes[rank] != local_rows:
