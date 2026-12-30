@@ -571,10 +571,9 @@ class AscendOpsDispatcher(BaseDispatcher):
         return self._quant_mode("routing", "low_latency")
 
     def peek_allgather_row_sizes(
-        self, local_rows: int, group: Any = None
+        self, local_rows: int, group: Any
     ) -> Optional[list[int]]:
         """Return batch-derived TP row counts without issuing a collective, or None."""
-        target_group = self.tp_group if group is None else group
         forward = get_forward()
         row_sizes = forward.ascend_allgather_row_sizes
         if row_sizes is None:
@@ -589,8 +588,8 @@ class AscendOpsDispatcher(BaseDispatcher):
             # A captured segment cannot read the group's counts back from the
             # device. Capture gives every rank the same per-rank row count, so
             # the local count stands for the whole group.
-            row_sizes = [local_rows] * dist.get_world_size(target_group)
-        if row_sizes is None or len(row_sizes) != dist.get_world_size(target_group):
+            row_sizes = [local_rows] * dist.get_world_size(group)
+        if row_sizes is None or len(row_sizes) != dist.get_world_size(group):
             return None
         return row_sizes
 

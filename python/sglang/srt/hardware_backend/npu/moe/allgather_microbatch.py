@@ -23,7 +23,12 @@ from sglang.srt.hardware_backend.npu.moe.routing import INT8_QUANT_MODE
 from sglang.srt.hardware_backend.npu.utils import is_npu_a2
 from sglang.srt.layers.dp_attention import get_is_extend_in_batch
 from sglang.srt.layers.moe.token_dispatcher.ascend_ops import AscendOpsDispatcher
-from sglang.srt.layers.moe.topk import TopKOutput, TopKOutputChecker
+from sglang.srt.layers.moe.topk import (
+    TopK,
+    TopKOutput,
+    TopKOutputChecker,
+    TopKOutputFormat,
+)
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
@@ -57,7 +62,7 @@ class _MicrobatchPlan(msgspec.Struct, frozen=True):
 
 class _PendingMicrobatch(msgspec.Struct):
     owner_layer: Any
-    plan: _MicrobatchPlan
+    plan: Optional[_MicrobatchPlan]
     shared_fn: Optional[Callable[[], Optional[torch.Tensor]]]
     consumed: bool = False
     shared_out: Optional[torch.Tensor] = None
@@ -103,7 +108,7 @@ def _all_ranks_agree(
 def _is_group_sdma_eligible(
     dispatcher: AscendOpsDispatcher, device: torch.device
 ) -> bool:
-    """Cache TP-group SDMA (non-AIV) agreement once per (tp_group, device)."""
+    """Cache TP-group SDMA (non-AIV) agreement for the lifetime of the group."""
     cache: dict[tuple[int, int], bool] = get_context().get_buffer(
         _SDMA_ELIGIBLE_BUFFER_KEY, dict
     )
@@ -112,7 +117,10 @@ def _is_group_sdma_eligible(
     if eligible is None:
         non_aiv = os.environ.get("HCCL_OP_EXPANSION_MODE", "") not in _AIV_HCCL_MODES
         eligible = _all_ranks_agree(non_aiv, dispatcher, device)
-        cache[key] = eligible
+        coordinator = dispatcher.tp_coordinator
+        if isinstance(coordinator, GroupCoordinator):
+            cache[key] = eligible
+            coordinator.on_destroy(functools.partial(cache.pop, key, None))
     return eligible
 
 
@@ -169,7 +177,9 @@ def _plan_dense_prefill(
         return None
 
     # Leave unknown layouts to ordinary dispatch so pre-dispatch hooks run before row exchange.
-    row_sizes = dispatcher.peek_allgather_row_sizes(hidden_states.shape[0])
+    row_sizes = dispatcher.peek_allgather_row_sizes(
+        hidden_states.shape[0], dispatcher.tp_group
+    )
     if row_sizes is None:
         return None
 
@@ -480,6 +490,8 @@ def try_run_allgather_microbatch(
     if pending is not None and pending.owner_layer is layer and not pending.consumed:
         # Consume once before execution so hooks invoking nested MoE calls cannot steal it.
         pending.consumed = True
+        if pending.plan is None:
+            return None
         fn = pending.shared_fn
         pending.shared_fn = None
 
@@ -531,6 +543,8 @@ def try_allgather_microbatch_forward(
     moe,
     hidden_states: torch.Tensor,
     forward_batch,
+    *,
+    input_ids_global: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
     """Run A2 AllGather SDMA microbatch MoE via moe.experts(...) with tail shared overlap."""
     if torch.compiler.is_compiling():
@@ -544,6 +558,10 @@ def try_allgather_microbatch_forward(
         or moe._fuse_shared_experts_inside_sbo
         or not moe._shared_expert_tp1
         or moe.shared_experts is None
+        or (
+            isinstance(moe.topk, TopK)
+            and moe.topk.topk_config.output_format == TopKOutputFormat.BYPASSED
+        )
     ):
         return None
 
@@ -551,6 +569,21 @@ def try_allgather_microbatch_forward(
     if planned is None:
         return None
     dispatcher, plan, row_sizes = planned
+
+    # Vote before routing so a hook veto routes once via forward_deepep (preserving
+    # shared_experts input order and EPLB stats) and suppresses a retry in FusedMoE.
+    local_ok = _check_local_dynamic_ok(
+        moe.experts, dispatcher, hidden_states, row_sizes
+    )
+    if not _all_ranks_agree(local_ok, dispatcher, hidden_states.device):
+        veto = _PendingMicrobatch(owner_layer=moe.experts, plan=None, shared_fn=None)
+        token = _PENDING_MICROBATCH.set(veto)
+        try:
+            return moe.forward_deepep(
+                hidden_states, forward_batch, input_ids_global=input_ids_global
+            )
+        finally:
+            _PENDING_MICROBATCH.reset(token)
 
     if hidden_states.shape[0] > 0:
         router_logits = moe.gate(hidden_states, forward_batch=forward_batch)
@@ -562,23 +595,18 @@ def try_allgather_microbatch_forward(
         topk_output = moe.topk.empty_topk_output(hidden_states.device)
         shared_fn = None
 
-    # Vote before entering moe.experts(...) so a mutating hook veto falls back to
-    # forward_deepep in its original order (shared experts see the untouched input).
-    local_ok = _check_local_dynamic_ok(
-        moe.experts,
-        dispatcher,
-        hidden_states,
-        row_sizes,
-        topk_output=topk_output,
-    )
-    if not _all_ranks_agree(local_ok, dispatcher, hidden_states.device):
-        return None
+    if TopKOutputChecker.format_is_standard(topk_output):
+        pending = _PendingMicrobatch(
+            owner_layer=moe.experts,
+            plan=plan,
+            shared_fn=shared_fn,
+        )
+        shared_out: Optional[torch.Tensor] = None
+    else:
+        # Non-standard TopK cannot enter microbatching; reuse already-computed TopK once.
+        shared_out = shared_fn() if shared_fn is not None else None
+        pending = _PendingMicrobatch(owner_layer=moe.experts, plan=None, shared_fn=None)
 
-    pending = _PendingMicrobatch(
-        owner_layer=moe.experts,
-        plan=plan,
-        shared_fn=shared_fn,
-    )
     token = _PENDING_MICROBATCH.set(pending)
     try:
         # Call moe.experts(...) intact so nn.Module forward hooks and weight offloaders run.
@@ -593,7 +621,7 @@ def try_allgather_microbatch_forward(
 
     return _scale_routed_and_add_shared(
         routed_out,
-        pending.shared_out,
+        pending.shared_out if pending.plan is not None else shared_out,
         routed_scaling_factor=moe.routed_scaling_factor,
         fused_in_topk=moe.routed_scaling_factor_fused_in_topk,
     )

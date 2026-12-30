@@ -1332,7 +1332,10 @@ class DeepseekV2MoE(nn.Module):
                     )
 
                     output = try_allgather_microbatch_forward(
-                        self, hidden_states, forward_batch
+                        self,
+                        hidden_states,
+                        forward_batch,
+                        input_ids_global=input_ids_global,
                     )
                     if output is not None:
                         return output
