@@ -171,11 +171,13 @@ class AscendOpsDispatcher(BaseDispatcher):
         super().__init__()
         self.moe_ascend_ops_config = moe_ascend_ops_config or AscendOpsConfig()
         parallel = get_parallel()
-        self.tp_group = parallel.tp_group.device_group
+        self.tp_coordinator = parallel.tp_group
+        self.tp_group = self.tp_coordinator.device_group
         self.ep_coordinator = parallel.moe_ep_group
         self.ep_group = self.ep_coordinator.device_group
         self.ep_size = self.ep_coordinator.world_size
         self.ep_rank = self.ep_coordinator.rank_in_group
+        self._allgather_microbatch_eligible: Optional[tuple[int, bool]] = None
         self.num_experts = moe_runner_config.num_experts
         self.num_local_experts = moe_runner_config.num_local_experts
         self.copy_expert_num = 0
@@ -584,9 +586,10 @@ class AscendOpsDispatcher(BaseDispatcher):
         row_sizes: list[int],
         input_dtype: torch.dtype,
         quant_mode: int,
+        group: Any = None,
     ) -> AscendOpsDispatchOutput:
         state = _AllGatherState(
-            group=self.tp_group,
+            group=self.tp_group if group is None else group,
             row_sizes=row_sizes,
             input_dtype=input_dtype,
         )
@@ -691,21 +694,15 @@ class AscendOpsDispatcher(BaseDispatcher):
                     (0, (self.hidden_size + 63) // 64, 2), dtype=torch.uint8
                 )
 
-        state = _AllGatherState(
-            group=group,
-            row_sizes=row_sizes,
-            input_dtype=input_dtype,
-        )
-        return AscendOpsDispatchOutput(
+        return self.make_allgather_dispatch_output(
             hidden_states=gather_rows(hidden_states),
             hidden_states_scale=gather_rows(scales) if scales is not None else None,
             topk_weights=gather_rows(topk_weights.float()),
             topk_ids=gather_rows(topk_ids.to(torch.int32)),
-            expert_tokens=None,
-            group_list_type=1,
-            exec_mode="allgather",
+            row_sizes=row_sizes,
+            input_dtype=input_dtype,
             quant_mode=quant_mode,
-            forward_state=state,
+            group=group,
         )
 
     def _combine_allgather(
