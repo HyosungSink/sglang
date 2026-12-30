@@ -197,6 +197,7 @@ class AscendOpsDispatcher(BaseDispatcher):
             )
         if self.moe_ascend_ops_config.uses_fused_op:
             self._init_fused_op(moe_runner_config)
+        self.allgather_microbatch_supported = False
         if self.moe_ascend_ops_config.prefill == "allgather":
             if not (
                 parallel.tp_size == parallel.moe_ep_size
@@ -206,6 +207,10 @@ class AscendOpsDispatcher(BaseDispatcher):
                     "NPU AllGather requires TP=EP and contiguous expert "
                     "placement (per-rank fused shared slots included)"
                 )
+            if self.ep_size >= 2:
+                from sglang.srt.hardware_backend.npu.utils import is_npu_a2
+
+                self.allgather_microbatch_supported = is_npu_a2()
 
     def _init_fused_op(self, config: MoeRunnerConfig) -> None:
         from sglang.srt.hardware_backend.npu.utils import is_npu_arch35

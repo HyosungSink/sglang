@@ -20,7 +20,6 @@ import torch.distributed as dist
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.distributed.utils import reduce_scatter_single
 from sglang.srt.hardware_backend.npu.moe.routing import INT8_QUANT_MODE
-from sglang.srt.hardware_backend.npu.utils import is_npu_a2
 from sglang.srt.layers.dp_attention import get_is_extend_in_batch
 from sglang.srt.layers.moe.token_dispatcher.ascend_ops import AscendOpsDispatcher
 from sglang.srt.layers.moe.topk import (
@@ -136,13 +135,25 @@ def _has_active_hooks(dispatcher: AscendOpsDispatcher) -> bool:
     )
 
 
+def _has_module_hooks(module: torch.nn.Module) -> bool:
+    return bool(
+        module._forward_hooks
+        or module._forward_pre_hooks
+        or torch.nn.modules.module._global_forward_hooks
+        or torch.nn.modules.module._global_forward_pre_hooks
+    )
+
+
 def _plan_dense_prefill(
     layer,
     hidden_states: torch.Tensor,
 ) -> Optional[tuple[AscendOpsDispatcher, _MicrobatchPlan, list[int]]]:
     """Run all zero-collective local and batch-metadata gates before any vote."""
+    dispatcher = layer.dispatcher
     if (
-        not get_is_extend_in_batch()
+        not isinstance(dispatcher, AscendOpsDispatcher)
+        or not dispatcher.allgather_microbatch_supported
+        or not get_is_extend_in_batch()
         or torch.npu.is_current_stream_capturing()
         or is_in_prefill_graph_scope()
         or is_in_breakable_cuda_graph()
@@ -150,13 +161,8 @@ def _plan_dense_prefill(
     ):
         return None
 
-    dispatcher = layer.dispatcher
     if (
-        not isinstance(dispatcher, AscendOpsDispatcher)
-        or dispatcher.moe_ascend_ops_config.prefill != "allgather"
-        or dispatcher.ep_size < 2
-        or not is_npu_a2()
-        or layer._dwdp_bound
+        layer._dwdp_bound
         or layer._has_fused_shared
         or layer._use_ascend_fuseep
         or layer.reduce_results
@@ -500,14 +506,13 @@ def try_run_allgather_microbatch(
                 pending.shared_out = fn()
             return pending.shared_out
 
-        topk_weights, topk_ids, _ = topk_output
         return _execute_microbatch_pipeline(
             layer=layer,
             dispatcher=layer.dispatcher,
             plan=pending.plan,
             hidden_states=hidden_states,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
+            topk_weights=topk_output.topk_weights,
+            topk_ids=topk_output.topk_ids,
             shared_fn=_run_shared_once if fn is not None else None,
         )
 
@@ -527,16 +532,32 @@ def try_run_allgather_microbatch(
     if not _all_ranks_agree(local_ok, dispatcher, hidden_states.device):
         return None
 
-    topk_weights, topk_ids, _ = topk_output
     return _execute_microbatch_pipeline(
         layer=layer,
         dispatcher=dispatcher,
         plan=plan,
         hidden_states=hidden_states,
-        topk_weights=topk_weights,
-        topk_ids=topk_ids,
+        topk_weights=topk_output.topk_weights,
+        topk_ids=topk_output.topk_ids,
         shared_fn=None,
     )
+
+
+def _fallback_deepep(
+    moe,
+    hidden_states: torch.Tensor,
+    forward_batch,
+    *,
+    input_ids_global: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    veto = _PendingMicrobatch(owner_layer=moe.experts, plan=None, shared_fn=None)
+    token = _PENDING_MICROBATCH.set(veto)
+    try:
+        return moe.forward_deepep(
+            hidden_states, forward_batch, input_ids_global=input_ids_global
+        )
+    finally:
+        _PENDING_MICROBATCH.reset(token)
 
 
 def try_allgather_microbatch_forward(
@@ -547,10 +568,17 @@ def try_allgather_microbatch_forward(
     input_ids_global: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
     """Run A2 AllGather SDMA microbatch MoE via moe.experts(...) with tail shared overlap."""
-    if torch.compiler.is_compiling():
+    if (
+        torch.compiler.is_compiling()
+        or not isinstance(moe.experts.dispatcher, AscendOpsDispatcher)
+        or not moe.experts.dispatcher.allgather_microbatch_supported
+        or not get_is_extend_in_batch()
+    ):
         return None
-    # Require replicated shared experts (_shared_expert_tp1) so Phase 3 issues no tp_group
-    # collective while ReduceScatter(K-1) is active on comm_s.
+    # Require exact built-in TopK with STANDARD output so active and idle ranks
+    # produce the same TopKOutput type after the pre-routing vote, and require
+    # replicated shared experts (_shared_expert_tp1) so Phase 3 issues no
+    # tp_group collective while ReduceScatter(K-1) is active on comm_s.
     if (
         moe.is_nextn
         or moe.is_hash
@@ -558,32 +586,30 @@ def try_allgather_microbatch_forward(
         or moe._fuse_shared_experts_inside_sbo
         or not moe._shared_expert_tp1
         or moe.shared_experts is None
-        or (
-            isinstance(moe.topk, TopK)
-            and moe.topk.topk_config.output_format == TopKOutputFormat.BYPASSED
-        )
+        or type(moe.topk) is not TopK
+        or moe.topk.topk_config.output_format != TopKOutputFormat.STANDARD
     ):
         return None
 
     planned = _plan_dense_prefill(moe.experts, hidden_states)
     if planned is None:
-        return None
+        # Suppress a redundant planner pass inside FusedMoE.forward_impl.
+        return _fallback_deepep(
+            moe, hidden_states, forward_batch, input_ids_global=input_ids_global
+        )
     dispatcher, plan, row_sizes = planned
 
-    # Vote before routing so a hook veto routes once via forward_deepep (preserving
-    # shared_experts input order and EPLB stats) and suppresses a retry in FusedMoE.
-    local_ok = _check_local_dynamic_ok(
-        moe.experts, dispatcher, hidden_states, row_sizes
+    # Vote before routing so dispatcher/router hooks veto uniformly across active
+    # and idle ranks, route once via forward_deepep, and suppress retry in FusedMoE.
+    local_ok = (
+        _check_local_dynamic_ok(moe.experts, dispatcher, hidden_states, row_sizes)
+        and not _has_module_hooks(moe.topk)
+        and not (isinstance(moe.gate, torch.nn.Module) and _has_module_hooks(moe.gate))
     )
     if not _all_ranks_agree(local_ok, dispatcher, hidden_states.device):
-        veto = _PendingMicrobatch(owner_layer=moe.experts, plan=None, shared_fn=None)
-        token = _PENDING_MICROBATCH.set(veto)
-        try:
-            return moe.forward_deepep(
-                hidden_states, forward_batch, input_ids_global=input_ids_global
-            )
-        finally:
-            _PENDING_MICROBATCH.reset(token)
+        return _fallback_deepep(
+            moe, hidden_states, forward_batch, input_ids_global=input_ids_global
+        )
 
     if hidden_states.shape[0] > 0:
         router_logits = moe.gate(hidden_states, forward_batch=forward_batch)
@@ -595,18 +621,11 @@ def try_allgather_microbatch_forward(
         topk_output = moe.topk.empty_topk_output(hidden_states.device)
         shared_fn = None
 
-    if TopKOutputChecker.format_is_standard(topk_output):
-        pending = _PendingMicrobatch(
-            owner_layer=moe.experts,
-            plan=plan,
-            shared_fn=shared_fn,
-        )
-        shared_out: Optional[torch.Tensor] = None
-    else:
-        # Non-standard TopK cannot enter microbatching; reuse already-computed TopK once.
-        shared_out = shared_fn() if shared_fn is not None else None
-        pending = _PendingMicrobatch(owner_layer=moe.experts, plan=None, shared_fn=None)
-
+    pending = _PendingMicrobatch(
+        owner_layer=moe.experts,
+        plan=plan,
+        shared_fn=shared_fn,
+    )
     token = _PENDING_MICROBATCH.set(pending)
     try:
         # Call moe.experts(...) intact so nn.Module forward hooks and weight offloaders run.
@@ -621,7 +640,7 @@ def try_allgather_microbatch_forward(
 
     return _scale_routed_and_add_shared(
         routed_out,
-        pending.shared_out if pending.plan is not None else shared_out,
+        pending.shared_out,
         routed_scaling_factor=moe.routed_scaling_factor,
         fused_in_topk=moe.routed_scaling_factor_fused_in_topk,
     )

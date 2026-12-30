@@ -2081,7 +2081,7 @@ class FusedMoE(torch.nn.Module):
         if (
             _is_npu
             and isinstance(self.dispatcher, AscendOpsDispatcher)
-            and self.dispatcher.moe_ascend_ops_config.prefill == "allgather"
+            and self.dispatcher.allgather_microbatch_supported
         ):
             from sglang.srt.hardware_backend.npu.moe.allgather_microbatch import (
                 try_run_allgather_microbatch,
