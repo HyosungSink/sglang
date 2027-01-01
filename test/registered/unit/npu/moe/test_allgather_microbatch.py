@@ -536,6 +536,7 @@ class TestMicrobatchPipelineParity(CustomTestCase):
                     ]
 
                 fake_npu = _FakeNpu()
+                prev_ev = None
                 ag_q_idx = [0]
                 ag_p_idx = [0]
                 rs_idx = [0]
@@ -545,6 +546,9 @@ class TestMicrobatchPipelineParity(CustomTestCase):
                 r1_contribs: list[torch.Tensor] = []
 
                 def _fake_all_gather(dst, src, group=None):
+                    # Any prior layer's final RS must drain before new gathers start.
+                    if prev_ev is not None:
+                        self.assertEqual(prev_ev.synced, 1)
                     comm_s = fake_npu.comm_streams[0]
                     # comm_s must wait on main_s's latest prep event before gathering.
                     self.assertIs(
@@ -966,16 +970,26 @@ class TestDeepSeekShortcutInvariants(CustomTestCase):
         ):
             self.assertIsNone(am.try_run_allgather_microbatch(experts, x, topk_out))
 
-        # 4. Active rank executes moe.experts(...) with nn.Module hook intact; nested
-        #    re-entry inside the hook sees consumed=True and cannot steal shared_fn.
+        # 4. Active rank executes moe.experts(...) with nn.Module hooks intact:
+        #    a different layer in a pre-hook cannot claim pending (owner_layer check),
+        #    and same-layer post-hook re-entry sees consumed=True (single-use check).
         gate.calls = 0
         moe.shared_calls = 0
+        other_experts = _StubExpertsLayer(dispatcher, core_fn=lambda d: d.hidden_states)
+        pre_nested_seen = []
         nested_seen = []
 
         def _pipeline_stub(*, hidden_states, shared_fn, **kwargs):
             if shared_fn is not None:
                 shared_fn()
             return torch.full_like(hidden_states, 2.0)
+
+        def _experts_pre_hook(_mod, _args):
+            pre_nested_seen.append(
+                am.try_run_allgather_microbatch(
+                    other_experts, x, topk.empty_topk_output(x.device)
+                )
+            )
 
         def _experts_hook(_mod, inp, out):
             nested_seen.append(
@@ -985,6 +999,7 @@ class TestDeepSeekShortcutInvariants(CustomTestCase):
             )
             return out
 
+        pre_handle = experts.register_forward_pre_hook(_experts_pre_hook)
         exp_handle = experts.register_forward_hook(_experts_hook)
         try:
             with (
@@ -993,7 +1008,7 @@ class TestDeepSeekShortcutInvariants(CustomTestCase):
                 patch.object(
                     am,
                     "_plan_dense_prefill",
-                    side_effect=[(dispatcher, plan, [4, 4]), None],
+                    side_effect=[(dispatcher, plan, [4, 4]), None, None],
                 ),
                 patch.object(am.dist, "get_rank", return_value=0),
                 patch.object(
@@ -1005,10 +1020,12 @@ class TestDeepSeekShortcutInvariants(CustomTestCase):
             ):
                 out = am.try_allgather_microbatch_forward(moe, x, None)
         finally:
+            pre_handle.remove()
             exp_handle.remove()
 
         # routed(2.0) * routed_scaling_factor(2.0) + shared(3.0) == 7.0
         self.assertEqual(moe.shared_calls, 1)
+        self.assertEqual(pre_nested_seen, [None])
         self.assertEqual(nested_seen, [None])
         torch.testing.assert_close(out, torch.full_like(x, 7.0))
 
