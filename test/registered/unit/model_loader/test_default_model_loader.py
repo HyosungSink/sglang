@@ -929,5 +929,212 @@ class TestOverrideLoadFormatExtraConfigFiltering(CustomTestCase):
             DefaultModelLoader(target_cfg)
 
 
+class TestProcessedLoadingTwoPhase(CustomTestCase):
+    def test_sharded_loader_defers_value_checks_until_after_copy(self):
+        from safetensors.torch import save_file
+
+        from sglang.srt.layers.quantization.base_config import QuantizeMethodBase
+        from sglang.srt.runtime_context import get_parallel
+
+        class _TwoPhaseMethod(QuantizeMethodBase):
+            def create_weights(self, layer, *_args, **_kwargs):
+                layer.register_parameter(
+                    "weight",
+                    torch.nn.Parameter(torch.empty(2, 4), requires_grad=False),
+                )
+                layer.register_parameter(
+                    "scale",
+                    torch.nn.Parameter(torch.empty(2), requires_grad=False),
+                )
+
+            def apply(self, layer, x, bias=None):
+                return x
+
+            def process_weights_after_loading(self, layer):
+                assert torch.isfinite(layer.scale).all()
+                layer.register_parameter(
+                    "derived_scale",
+                    torch.nn.Parameter(
+                        layer.scale.sum().reshape(1), requires_grad=False
+                    ),
+                )
+                layer.effective_alpha = layer.scale.max().item()
+
+            def prepare_weights_for_processed_loading(self, layer):
+                # Must not inspect uninitialized scale values before copy.
+                layer.register_parameter(
+                    "derived_scale",
+                    torch.nn.Parameter(
+                        torch.empty(1, dtype=layer.scale.dtype), requires_grad=False
+                    ),
+                )
+
+            def finalize_processed_weights_after_loading(self, layer):
+                assert torch.isfinite(layer.scale).all()
+                layer.effective_alpha = layer.scale.max().item()
+
+        def build_model():
+            m = torch.nn.Module()
+            m.proj = torch.nn.Module()
+            method = _TwoPhaseMethod()
+            method.create_weights(m.proj)
+            m.proj.quant_method = method
+            return m
+
+        src = build_model()
+        with torch.no_grad():
+            src.proj.weight.fill_(1.5)
+            src.proj.scale.copy_(torch.tensor([0.25, 0.75]))
+        src.proj.quant_method.process_weights_after_loading(src.proj)
+
+        dst = build_model()
+        for p in dst.parameters():
+            p.data.fill_(float("nan"))
+
+        loader = loader_mod.ShardedStateLoader(LoadConfig(load_format="sharded_state"))
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            get_parallel().override(tp_rank=0, tp_size=1, pp_rank=0),
+        ):
+            loader_mod.ShardedStateLoader.save_model(src, directory)
+            model_config = SimpleNamespace(
+                model_path=directory,
+                revision=None,
+                dtype=torch.float32,
+                quantization=None,
+                is_lm_only=False,
+            )
+            with (
+                patch.object(loader_mod, "_get_quantization_config", return_value=None),
+                patch.object(loader_mod, "_initialize_model", return_value=dst),
+            ):
+                loaded = loader.load_model(
+                    model_config=model_config,
+                    device_config=SimpleNamespace(device="cpu"),
+                )
+            self.assertAlmostEqual(loaded.proj.effective_alpha, 0.75)
+            torch.testing.assert_close(
+                loaded.proj.derived_scale, torch.tensor([1.0]), rtol=0, atol=0
+            )
+
+            # reload_weights must also refresh non-parameter derived state.
+            with torch.no_grad():
+                src.proj.scale.copy_(torch.tensor([0.5, 2.5]))
+                src.proj.derived_scale.copy_(torch.tensor([3.0]))
+            save_file(
+                loader_mod.ShardedStateLoader._filter_subtensors(src.state_dict()),
+                os.path.join(directory, "model-rank-0-part-0.safetensors"),
+            )
+            loader.reload_weights(loaded, model_config)
+            self.assertAlmostEqual(loaded.proj.effective_alpha, 2.5)
+            torch.testing.assert_close(
+                loaded.proj.derived_scale, torch.tensor([3.0]), rtol=0, atol=0
+            )
+
+    def test_modelopt_fp8_moe_2d_scales_sharded_reload_skips_requant(self):
+        from safetensors.torch import save_file
+
+        from sglang.srt.layers.moe import MoeRunnerBackend
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptFp8Config,
+            ModelOptFp8MoEMethod,
+        )
+        from sglang.srt.runtime_context import get_parallel
+
+        def make_layer_model():
+            m = torch.nn.Module()
+            layer = m.experts = torch.nn.Module()
+            layer.moe_runner_config = MoeRunnerConfig(is_gated=True)
+            layer.intermediate_size_per_partition = 16
+            layer.register_parameter(
+                "w13_weight",
+                torch.nn.Parameter(
+                    torch.empty((2, 32, 16), dtype=torch.float8_e4m3fn),
+                    requires_grad=False,
+                ),
+            )
+            layer.register_parameter(
+                "w2_weight",
+                torch.nn.Parameter(
+                    torch.empty((2, 16, 16), dtype=torch.float8_e4m3fn),
+                    requires_grad=False,
+                ),
+            )
+            layer.register_parameter(
+                "w13_weight_scale",
+                torch.nn.Parameter(
+                    torch.full((2, 2), torch.finfo(torch.float32).min),
+                    requires_grad=False,
+                ),
+            )
+            layer.register_parameter(
+                "w2_weight_scale",
+                torch.nn.Parameter(
+                    torch.full((2,), torch.finfo(torch.float32).min),
+                    requires_grad=False,
+                ),
+            )
+            layer.register_parameter(
+                "w13_input_scale",
+                torch.nn.Parameter(torch.ones(2), requires_grad=False),
+            )
+            layer.register_parameter(
+                "w2_input_scale",
+                torch.nn.Parameter(torch.ones(2), requires_grad=False),
+            )
+            layer.quant_method = ModelOptFp8MoEMethod(
+                ModelOptFp8Config(is_checkpoint_fp8_serialized=True)
+            )
+            layer.quant_method._moe_runner_backend = MoeRunnerBackend.TRITON
+            return m
+
+        saved_state = {
+            "experts.w13_weight": torch.ones((2, 32, 16), dtype=torch.float8_e4m3fn),
+            "experts.w2_weight": torch.ones((2, 16, 16), dtype=torch.float8_e4m3fn),
+            "experts.w13_weight_scale": torch.tensor([0.25, 0.5], dtype=torch.float32),
+            "experts.w2_weight_scale": torch.tensor([0.125, 0.75], dtype=torch.float32),
+            "experts.w13_input_scale": torch.tensor(0.5, dtype=torch.float32),
+            "experts.w2_input_scale": torch.tensor(0.25, dtype=torch.float32),
+        }
+        dst = make_layer_model()
+        with torch.no_grad():
+            dst.experts.w13_weight.fill_(float("nan"))
+            dst.experts.w2_weight.fill_(float("nan"))
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            get_parallel().override(tp_rank=0, tp_size=1, pp_rank=0),
+            patch.object(loader_mod, "_get_quantization_config", return_value=None),
+            patch.object(loader_mod, "_initialize_model", return_value=dst),
+            patch(
+                "sglang.srt.layers.quantization.modelopt_quant.scaled_fp8_quant",
+                side_effect=AssertionError("must not requantize uninitialized weights"),
+            ),
+        ):
+            save_file(
+                saved_state, os.path.join(directory, "model-rank-0-part-0.safetensors")
+            )
+            model_config = SimpleNamespace(
+                model_path=directory,
+                revision=None,
+                dtype=torch.float32,
+                quantization="modelopt_fp8",
+                _is_already_quantized=lambda: True,
+                is_lm_only=False,
+            )
+            loader = loader_mod.ShardedStateLoader(
+                LoadConfig(load_format="sharded_state")
+            )
+            loaded = loader.load_model(
+                model_config=model_config,
+                device_config=SimpleNamespace(device="cpu"),
+            )
+            for name, expected in saved_state.items():
+                torch.testing.assert_close(
+                    loaded.state_dict()[name].float(), expected.float(), rtol=0, atol=0
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

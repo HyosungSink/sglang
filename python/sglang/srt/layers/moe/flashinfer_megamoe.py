@@ -699,8 +699,29 @@ def make_nvfp4_megamoe_weight_loader(
     return load_weights
 
 
+def finalize_nvfp4_moe_weights_for_flashinfer_megamoe(layer: FusedMoE) -> None:
+    """Validate loaded MegaMOE FC1 alphas and refresh input normalization."""
+    _validate_nvfp4_fc1_alpha(layer)
+    if not envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get():
+        mega = _get_or_init_flashinfer_megamoe_layer_state(layer)
+        input_norm_const = _scalar_float(layer.w13_input_scale_quant)
+        if (
+            mega is not None
+            and input_norm_const != layer._flashinfer_megamoe_input_norm_const
+        ):
+            # FlashInfer captures this scalar by value; updating Python config
+            # would leave existing CUDA graphs using the old normalization.
+            raise ValueError(
+                "FlashInfer NVFP4 W4A4 MegaMOE weight reload requires an unchanged "
+                "input activation scale. Restart the server to change it."
+            )
+        layer._flashinfer_megamoe_input_norm_const = input_norm_const
+
+
 def prepare_nvfp4_moe_weights_for_flashinfer_megamoe(
     layer: FusedMoE,
+    *,
+    weights_loaded: bool = True,
 ) -> None:
     use_w4a16 = envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get()
     # Both NVFP4 modes reload into the same prepared allocations. Preserve the
@@ -740,7 +761,8 @@ def prepare_nvfp4_moe_weights_for_flashinfer_megamoe(
             f"ep_size, got {layer.num_experts=} and {layer.moe_ep_size=}."
         )
 
-    _validate_nvfp4_fc1_alpha(layer)
+    if weights_loaded:
+        _validate_nvfp4_fc1_alpha(layer)
     weight_views = getattr(layer, "_flashinfer_megamoe_weight_views", None)
     if weight_views is None:
         load_layouts = {}
@@ -762,18 +784,19 @@ def prepare_nvfp4_moe_weights_for_flashinfer_megamoe(
             hidden_size=layer.hidden_size,
         )
     else:
-        input_norm_const = _scalar_float(layer.w13_input_scale_quant)
-        if (
-            mega is not None
-            and input_norm_const != layer._flashinfer_megamoe_input_norm_const
-        ):
-            # FlashInfer captures this scalar by value; updating Python config
-            # would leave existing CUDA graphs using the old normalization.
-            raise ValueError(
-                "FlashInfer NVFP4 W4A4 MegaMOE weight reload requires an unchanged "
-                "input activation scale. Restart the server to change it."
-            )
-        layer._flashinfer_megamoe_input_norm_const = input_norm_const
+        if weights_loaded:
+            input_norm_const = _scalar_float(layer.w13_input_scale_quant)
+            if (
+                mega is not None
+                and input_norm_const != layer._flashinfer_megamoe_input_norm_const
+            ):
+                # FlashInfer captures this scalar by value; updating Python config
+                # would leave existing CUDA graphs using the old normalization.
+                raise ValueError(
+                    "FlashInfer NVFP4 W4A4 MegaMOE weight reload requires an unchanged "
+                    "input activation scale. Restart the server to change it."
+                )
+            layer._flashinfer_megamoe_input_norm_const = input_norm_const
         if get_device_sm() == 107:
             from flashinfer.moe_ep import preprocess_sm107_nvfp4_mega_weights
 

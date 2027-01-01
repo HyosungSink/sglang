@@ -662,32 +662,77 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
         k, n = layer.weight.shape
         return k % 16 == 0 and n % 16 == 0
 
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        """Requantizes weights after loading using the maximum scale."""
-        max_w_scale, quantized_weight = requantize_with_max_scale(
-            layer.weight, layer.weight_scale, layer.logical_widths
-        )
-        layer.weight = Parameter(quantized_weight.t(), requires_grad=False)
-        layer.use_flashinfer_bmm = self._can_use_flashinfer_bmm(layer)
-        if self.cutlass_fp8_supported and not layer.use_flashinfer_bmm:
-            max_w_scale = convert_to_channelwise(max_w_scale, layer.logical_widths)
-        layer.weight_scale = Parameter(max_w_scale, requires_grad=False)
-        layer.input_scale = Parameter(layer.input_scale.max(), requires_grad=False)
+    def _update_sm120_fp8_alpha(self, layer: torch.nn.Module) -> None:
+        input_scale = getattr(layer, "input_scale", None)
         if (
             self.use_sm120_fp8
             and layer.weight_scale.numel() == 1
-            and layer.input_scale.numel() == 1
+            and input_scale is not None
+            and input_scale.numel() == 1
         ):
             # Precompute the combined epilogue scale for the SM12x facade.
             layer.sm120_fp8_alpha = (
-                (layer.input_scale.float() * layer.weight_scale.float())
+                (input_scale.float() * layer.weight_scale.float())
                 .reshape(1)
                 .contiguous()
+            )
+
+    def _process_weights(self, layer: torch.nn.Module, *, weights_loaded: bool) -> None:
+        if weights_loaded:
+            max_w_scale, quantized_weight = requantize_with_max_scale(
+                layer.weight, layer.weight_scale, layer.logical_widths
+            )
+            layer.weight = Parameter(quantized_weight.t(), requires_grad=False)
+            layer.use_flashinfer_bmm = self._can_use_flashinfer_bmm(layer)
+            if self.cutlass_fp8_supported and not layer.use_flashinfer_bmm:
+                max_w_scale = convert_to_channelwise(max_w_scale, layer.logical_widths)
+            layer.weight_scale = Parameter(max_w_scale, requires_grad=False)
+            layer.input_scale = Parameter(layer.input_scale.max(), requires_grad=False)
+            self._update_sm120_fp8_alpha(layer)
+        else:
+            layer.weight = Parameter(
+                torch.empty(
+                    (layer.weight.shape[0], layer.weight.shape[1]),
+                    dtype=layer.weight.dtype,
+                    device=layer.weight.device,
+                ).t(),
+                requires_grad=False,
+            )
+            layer.use_flashinfer_bmm = self._can_use_flashinfer_bmm(layer)
+            if self.cutlass_fp8_supported and not layer.use_flashinfer_bmm:
+                w_scale_shape = (sum(layer.logical_widths), 1)
+            else:
+                w_scale_shape = ()
+            layer.weight_scale = Parameter(
+                torch.empty(
+                    w_scale_shape,
+                    dtype=layer.weight_scale.dtype,
+                    device=layer.weight_scale.device,
+                ),
+                requires_grad=False,
+            )
+            layer.input_scale = Parameter(
+                torch.empty(
+                    (),
+                    dtype=layer.input_scale.dtype,
+                    device=layer.input_scale.device,
+                ),
+                requires_grad=False,
             )
         if self.use_marlin:
             prepare_fp8_layer_for_marlin(layer)
             # Marlin uses FP8 weights with unquantized activations.
             del layer.input_scale
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        """Requantizes weights after loading using the maximum scale."""
+        self._process_weights(layer, weights_loaded=True)
+
+    def prepare_weights_for_processed_loading(self, layer: torch.nn.Module) -> None:
+        self._process_weights(layer, weights_loaded=False)
+
+    def finalize_processed_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        self._update_sm120_fp8_alpha(layer)
 
     def apply(
         self,
@@ -1427,7 +1472,16 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
 
         Only supports pre-quantized checkpoints with FP8 weights and scales.
         """
+        self._process_weights(layer, weights_loaded=True)
 
+    def prepare_weights_for_processed_loading(self, layer: torch.nn.Module) -> None:
+        self._process_weights(layer, weights_loaded=False)
+
+    def finalize_processed_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if self._bi_state is not None:
+            self._bi_state.prepare_after_loading(layer, layer.moe_runner_config)
+
+    def _process_weights(self, layer: torch.nn.Module, *, weights_loaded: bool) -> None:
         layer.w13_weight = Parameter(layer.w13_weight.data, requires_grad=False)
         layer.w2_weight = Parameter(layer.w2_weight.data, requires_grad=False)
 
@@ -1436,38 +1490,50 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
             # Fp8 moe kernel needs single weight scale for w13 per expert.
             # We take the max of the w1 and w3 scales then dequant and requant each expert.
             if layer.w13_weight_scale.dim() == 2:  # Shape: (num_experts, 2)
-                # Get the maximum scale across w1 and w3 for each expert
-                max_w13_scales = layer.w13_weight_scale.max(dim=1).values
+                if weights_loaded:
+                    # Get the maximum scale across w1 and w3 for each expert
+                    max_w13_scales = layer.w13_weight_scale.max(dim=1).values
 
-                # Requantize each expert's weights using the combined scale
-                # w13_weight has shape (num_experts, 2 * intermediate_size_per_partition, hidden_size)
-                # where the first intermediate_size_per_partition rows are w1, the next are w3
-                num_shards = 2 if layer.moe_runner_config.is_gated else 1
-                intermediate_size_per_partition = (
-                    layer.w13_weight.shape[1] // num_shards
-                )
-                for expert_id in range(layer.w13_weight.shape[0]):
-                    start = 0
-                    for shard_id in range(num_shards):  # (w1 and w3) or w13
-                        # Dequantize using the original scale for this shard
-                        dq_weight = per_tensor_dequantize(
-                            layer.w13_weight[expert_id][
-                                start : start + intermediate_size_per_partition, :
-                            ],
-                            layer.w13_weight_scale[expert_id][shard_id],
-                        )
-                        # Requantize using the combined max scale
-                        (
-                            layer.w13_weight[expert_id][
-                                start : start + intermediate_size_per_partition, :
-                            ],
-                            _,
-                        ) = scaled_fp8_quant(dq_weight, max_w13_scales[expert_id])
+                    # Requantize each expert's weights using the combined scale
+                    # w13_weight has shape (num_experts, 2 * intermediate_size_per_partition, hidden_size)
+                    # where the first intermediate_size_per_partition rows are w1, the next are w3
+                    num_shards = 2 if layer.moe_runner_config.is_gated else 1
+                    intermediate_size_per_partition = (
+                        layer.w13_weight.shape[1] // num_shards
+                    )
+                    for expert_id in range(layer.w13_weight.shape[0]):
+                        start = 0
+                        for shard_id in range(num_shards):  # (w1 and w3) or w13
+                            # Dequantize using the original scale for this shard
+                            dq_weight = per_tensor_dequantize(
+                                layer.w13_weight[expert_id][
+                                    start : start + intermediate_size_per_partition, :
+                                ],
+                                layer.w13_weight_scale[expert_id][shard_id],
+                            )
+                            # Requantize using the combined max scale
+                            (
+                                layer.w13_weight[expert_id][
+                                    start : start + intermediate_size_per_partition, :
+                                ],
+                                _,
+                            ) = scaled_fp8_quant(dq_weight, max_w13_scales[expert_id])
 
-                        start += intermediate_size_per_partition
+                            start += intermediate_size_per_partition
 
-                # Update the scale parameter to be per-expert instead of per-shard
-                layer.w13_weight_scale = Parameter(max_w13_scales, requires_grad=False)
+                    # Update the scale parameter to be per-expert instead of per-shard
+                    layer.w13_weight_scale = Parameter(
+                        max_w13_scales, requires_grad=False
+                    )
+                else:
+                    layer.w13_weight_scale = Parameter(
+                        torch.empty(
+                            layer.w13_weight_scale.shape[0],
+                            dtype=layer.w13_weight_scale.dtype,
+                            device=layer.w13_weight_scale.device,
+                        ),
+                        requires_grad=False,
+                    )
             else:
                 layer.w13_weight_scale = Parameter(
                     layer.w13_weight_scale.data, requires_grad=False
@@ -1552,7 +1618,10 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
             )
         elif self._moe_runner_backend.is_flashinfer_batch_invariant():
             assert self._bi_state is not None
-            self._bi_state.prepare_after_loading(layer, layer.moe_runner_config)
+            if weights_loaded:
+                self._bi_state.prepare_after_loading(layer, layer.moe_runner_config)
+            else:
+                self._bi_state._interleaved = layer.moe_runner_config.is_gated
         elif self._moe_runner_backend.is_triton():
             # Align FP8 intermediate row strides after TP loading for Triton GEMMs.
             w13, w2 = _pad_modelopt_fp8_moe_weights(
@@ -2597,21 +2666,24 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
         )
         layer.register_parameter("input_scale", input_scale)
 
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+    def _process_weights(self, layer: torch.nn.Module, *, weights_loaded: bool) -> None:
         if hasattr(layer, "input_scale"):
             del layer.input_scale
 
-        if torch.unique(layer.weight_scale_2).numel() != 1:
+        if weights_loaded and torch.unique(layer.weight_scale_2).numel() != 1:
             logger.warning(
                 "In NVFP4A16 linear, weight_scale_2 differs across fused "
                 "parallel layers. Accuracy may be degraded."
             )
 
-        copy_or_rebind_param(
-            layer,
-            "weight_global_scale",
-            layer.weight_scale_2.max().to(torch.float32),
+        weight_global_scale = (
+            layer.weight_scale_2.max().to(torch.float32)
+            if weights_loaded
+            else torch.empty(
+                (), dtype=torch.float32, device=layer.weight_scale_2.device
+            )
         )
+        copy_or_rebind_param(layer, "weight_global_scale", weight_global_scale)
         del layer.weight_scale_2
 
         if self.quant_config.group_size != 16:
@@ -2620,6 +2692,12 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
             )
         layer.quant_config = self.quant_config
         prepare_nvfp4_layer_for_marlin(layer)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        self._process_weights(layer, weights_loaded=True)
+
+    def prepare_weights_for_processed_loading(self, layer: torch.nn.Module) -> None:
+        self._process_weights(layer, weights_loaded=False)
 
     def apply(
         self,
@@ -3213,6 +3291,88 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Transform packed FP4 MoE weights and scales for the selected backend."""
+        self._process_weights(layer, weights_loaded=True)
+
+    def prepare_weights_for_processed_loading(self, layer: torch.nn.Module) -> None:
+        """Prepare NVFP4 MoE parameter shapes/workspaces before processed shard copy."""
+        self._process_weights(layer, weights_loaded=False)
+
+    def finalize_processed_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        """Validate loaded NVFP4 MoE scales and refresh non-parameter metadata."""
+        if get_moe_a2a_backend().is_megamoe():
+            return
+        moe_runner_backend = self._moe_runner_backend
+        if moe_runner_backend.is_lora_marlin():
+            moe_runner_backend = MoeRunnerBackend.MARLIN
+        elif moe_runner_backend.is_lora():
+            return
+        if self._bi_state is not None:
+            self._bi_state.prepare_after_loading(layer, layer.moe_runner_config)
+            return
+        if moe_runner_backend.is_marlin():
+            return
+        if moe_runner_backend.is_flashinfer_megamoe():
+            from sglang.srt.layers.moe.flashinfer_megamoe import (
+                finalize_nvfp4_moe_weights_for_flashinfer_megamoe,
+            )
+
+            finalize_nvfp4_moe_weights_for_flashinfer_megamoe(layer)
+            return
+
+        w13_weight_scale_2 = layer.w13_weight_scale_2
+        if (
+            layer.moe_runner_config.is_gated
+            and w13_weight_scale_2.dim() == 2
+            and w13_weight_scale_2.shape[1] >= 2
+        ):
+            if self.enable_flashinfer_cutlass_moe or self.enable_flashinfer_cutedsl_moe:
+                layer._w13_scales_folded = bool(
+                    (w13_weight_scale_2[:, 0] != w13_weight_scale_2[:, 1]).any()
+                )
+            elif self.enable_flashinfer_trtllm_moe:
+                runner_config = layer.moe_runner_config
+                is_situ = runner_config.activation == "situ"
+                gemm1_clamp_limit = (
+                    None
+                    if is_situ
+                    else (runner_config.gemm1_clamp_limit or runner_config.swiglu_limit)
+                )
+                if gemm1_clamp_limit is not None:
+                    layer._w13_scales_folded = bool(
+                        (w13_weight_scale_2[:, 0] != w13_weight_scale_2[:, 1]).any()
+                    )
+
+        if (
+            not (
+                self.enable_flashinfer_cutlass_moe or self.enable_flashinfer_trtllm_moe
+            )
+            and self.enable_flashinfer_cutedsl_moe
+            and _use_nvfp4_dispatch()
+        ):
+            w13_input_scale = (
+                layer.w13_input_scale.max()
+                .to(torch.float32)
+                .repeat(layer.w13_input_scale.shape[0])
+            )
+            assert w13_input_scale.shape == (layer.num_experts,)
+            assert layer.moe_ep_size * layer.num_local_experts == layer.num_experts
+            w13_input_scale = w13_input_scale[
+                layer.moe_ep_rank * layer.num_local_experts : (layer.moe_ep_rank + 1)
+                * layer.num_local_experts
+            ]
+            assert torch.all(w13_input_scale == w13_input_scale[0])
+
+        if (
+            self._is_cutedsl_v2_standard
+            and getattr(layer, "_cutedsl_wrapper", None) is not None
+        ):
+            from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (
+                refresh_cutedsl_standard_scales_for_weight_update,
+            )
+
+            refresh_cutedsl_standard_scales_for_weight_update(layer)
+
+    def _process_weights(self, layer: torch.nn.Module, *, weights_loaded: bool) -> None:
         w13_interleaved = getattr(layer, "inference_moe_w13_interleaved", False)
         if w13_interleaved and not getattr(layer, "_w13_deinterleaved", False):
             up_first = self.use_flashinfer_trtllm_weight_layout
@@ -3241,7 +3401,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             return
         if self._bi_state is not None:
             layer.dispatcher.set_quant_config({"input_global_scale": None})
-            self._bi_state.prepare_after_loading(layer, layer.moe_runner_config)
+            if weights_loaded:
+                self._bi_state.prepare_after_loading(layer, layer.moe_runner_config)
+            else:
+                self._bi_state._interleaved = layer.moe_runner_config.is_gated
             return
         use_nvfp4_dispatch = _use_nvfp4_dispatch()
         if moe_runner_backend.is_marlin():
@@ -3256,7 +3419,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                     # Some checkpoints store a shared scale for w1/w3.
                     w13_weight_scale_2 = layer.w13_weight_scale_2
                 else:
-                    if layer.w13_weight_scale_2.shape[1] >= 2:
+                    if weights_loaded and layer.w13_weight_scale_2.shape[1] >= 2:
                         check_gated_w13_scale_collapse_for_marlin(
                             intermediate_size=layer.w13_weight.shape[1] // 2,
                             w1_global_scale=layer.w13_weight_scale_2[:, 0],
@@ -3296,12 +3459,15 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             # The checkpoint's two columns stay as loaded; the alphas carry the
             # folded scale. A 1-D or single-column scale is already shared
             # (_compute_gemm1_alphas).
-            w13_weight_scale_2 = _share_w13_scale(
-                layer,
-                w13_weight_scale_2[:, 0],
-                w13_weight_scale_2[:, 1],
-                up_first=self._w3_rows_first(w13_interleaved),
-            )
+            if weights_loaded:
+                w13_weight_scale_2 = _share_w13_scale(
+                    layer,
+                    w13_weight_scale_2[:, 0],
+                    w13_weight_scale_2[:, 1],
+                    up_first=self._w3_rows_first(w13_interleaved),
+                )
+            else:
+                w13_weight_scale_2 = w13_weight_scale_2[:, 0]
 
         # Calculate input scales based on strategy
         if self.enable_flashinfer_cutlass_moe or self.enable_flashinfer_trtllm_moe:
@@ -3342,7 +3508,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             w2_input_scale = _slice_scale(w2_input_scale)
 
             if use_nvfp4_dispatch:
-                assert torch.all(w13_input_scale == w13_input_scale[0])
+                if weights_loaded:
+                    assert torch.all(w13_input_scale == w13_input_scale[0])
                 w13_input_scale = w13_input_scale[0]
         else:
             w13_input_scale = layer.w13_input_scale.max(dim=-1).values.to(torch.float32)
@@ -3395,11 +3562,15 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 # The kernel clamps both raw halves with one limit, so move both onto
                 # the larger alpha. Both alphas carry w13_input_scale, so their
                 # ratio is the w1 and w3 weight scales' ratio.
-                shared_alphas = _share_w13_scale(
-                    layer,
-                    layer.g1_alphas,
-                    layer.g1_alphas_up,
-                    up_first=self._w3_rows_first(w13_interleaved),
+                shared_alphas = (
+                    _share_w13_scale(
+                        layer,
+                        layer.g1_alphas,
+                        layer.g1_alphas_up,
+                        up_first=self._w3_rows_first(w13_interleaved),
+                    )
+                    if weights_loaded
+                    else layer.g1_alphas
                 )
                 copy_or_rebind_param(layer, "g1_alphas", shared_alphas)
                 copy_or_rebind_param(layer, "g1_alphas_up", shared_alphas)
@@ -3505,7 +3676,9 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 prepare_nvfp4_moe_weights_for_flashinfer_megamoe,
             )
 
-            prepare_nvfp4_moe_weights_for_flashinfer_megamoe(layer)
+            prepare_nvfp4_moe_weights_for_flashinfer_megamoe(
+                layer, weights_loaded=weights_loaded
+            )
             return
 
         # Weight processing based on strategy
@@ -3655,7 +3828,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                         sf_vec_size=sf_vec_size,
                     ),
                 )
-                if layer._cutedsl_wrapper is not None:
+                if (
+                    weights_loaded
+                    and getattr(layer, "_cutedsl_wrapper", None) is not None
+                ):
                     refresh_cutedsl_standard_scales_for_weight_update(layer)
 
     @property

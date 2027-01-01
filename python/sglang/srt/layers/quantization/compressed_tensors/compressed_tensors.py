@@ -1744,6 +1744,18 @@ class CompressedTensorsFusedMoEMethod(FusedMoEMethodBase):
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
         layer.scheme.restore_weights_before_loading(layer)
 
+    def prepare_weights_for_processed_loading(self, layer: torch.nn.Module) -> None:
+        fn = getattr(layer.scheme, "prepare_weights_for_processed_loading", None)
+        if fn is not None:
+            fn(layer)
+        else:
+            layer.scheme.process_weights_after_loading(layer)
+
+    def finalize_processed_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        fn = getattr(layer.scheme, "finalize_processed_weights_after_loading", None)
+        if fn is not None:
+            fn(layer)
+
     def create_weights(
         self,
         layer: torch.nn.Module,

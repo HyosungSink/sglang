@@ -53,6 +53,22 @@ class QuantizeMethodBase(ABC):
         """
         return
 
+    def prepare_weights_for_processed_loading(self, layer: nn.Module) -> None:
+        """Prepare parameter shapes/aliases before copying pre-processed shards.
+
+        Called by loaders that copy already-processed tensors directly into
+        ``model.state_dict()`` (such as ``ShardedStateLoader`` and
+        ``PreshardedModelLoader``) while parameters still hold uninitialized
+        memory. Implementations must not rely on parameter values here; defer
+        value-dependent validation and derived non-parameter state to
+        ``finalize_processed_weights_after_loading``.
+        """
+        self.process_weights_after_loading(layer)
+
+    def finalize_processed_weights_after_loading(self, layer: nn.Module) -> None:
+        """Validate loaded values and refresh derived non-parameter state."""
+        return
+
 
 class LinearMethodBase(QuantizeMethodBase):
     """Base class for different (maybe quantized) linear methods."""
@@ -99,6 +115,18 @@ class SchemeLinearMethodMixin:
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         layer.scheme.process_weights_after_loading(layer)
+
+    def prepare_weights_for_processed_loading(self, layer: torch.nn.Module) -> None:
+        fn = getattr(layer.scheme, "prepare_weights_for_processed_loading", None)
+        if fn is not None:
+            fn(layer)
+        else:
+            layer.scheme.process_weights_after_loading(layer)
+
+    def finalize_processed_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        fn = getattr(layer.scheme, "finalize_processed_weights_after_loading", None)
+        if fn is not None:
+            fn(layer)
 
     def create_weights(
         self,

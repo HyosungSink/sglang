@@ -1239,5 +1239,740 @@ class TestModelOptQuantConfigPackedModulesMapping(CustomTestCase):
         )
 
 
+class TestModelOptShardedStateReload(CustomTestCase):
+    """ShardedStateLoader must not read uninitialized parameters before copy."""
+
+    @staticmethod
+    def _make_nvfp4_moe_model(*, backend, quant_config, intermediate=64, device="cuda"):
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptNvFp4FusedMoEMethod,
+        )
+        from sglang.srt.runtime_context import get_flags
+
+        with get_flags().moe.override(runner_backend=backend):
+            method = ModelOptNvFp4FusedMoEMethod(quant_config)
+            model = nn.Module()
+            layer = model.experts = nn.Module()
+            layer.num_experts = 4
+            layer.num_local_experts = 4
+            layer.moe_ep_rank = 0
+            layer.moe_ep_size = 1
+            layer._cutedsl_wrapper = None
+            layer.moe_runner_config = MoeRunnerConfig(is_gated=True)
+            layer.dispatcher = SimpleNamespace(set_quant_config=lambda cfg: None)
+            method.moe_runner_config = layer.moe_runner_config
+            with torch.device(device):
+                method.create_weights(
+                    layer=layer,
+                    num_experts=4,
+                    hidden_size=128,
+                    intermediate_size_per_partition=intermediate,
+                    params_dtype=torch.bfloat16,
+                )
+            layer.quant_method = method
+            return model
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_nvfp4_moe_sharded_reload_ignores_uninitialized_scales(self):
+        import sglang.srt.model_loader.loader as loader_mod
+        from sglang.srt.configs.load_config import LoadFormat
+        from sglang.srt.layers.moe import MoeRunnerBackend
+        from sglang.srt.runtime_context import get_flags, get_parallel
+        from sglang.srt.utils.device import get_device_capability
+
+        cap = get_device_capability(0)
+        qcfg = ModelOptFp4Config.from_config(
+            {
+                "quant_method": "modelopt",
+                "quant_algo": "NVFP4",
+                "group_size": 16,
+                "exclude_modules": [],
+            }
+        )
+        cases = [(MoeRunnerBackend.MARLIN, 80)]
+        if cap[0] in (10, 11, 12):
+            cases.extend(
+                [
+                    (MoeRunnerBackend.AUTO, 64),
+                    (MoeRunnerBackend.FLASHINFER_CUTLASS, 64),
+                ]
+            )
+
+        for backend, intermediate in cases:
+            with (
+                self.subTest(backend=backend, intermediate=intermediate),
+                get_parallel().override(
+                    tp_rank=0,
+                    tp_size=1,
+                    pp_rank=0,
+                    pp_size=1,
+                    moe_ep_size=1,
+                    moe_ep_rank=0,
+                ),
+                get_flags().moe.override(runner_backend=backend),
+            ):
+                src = self._make_nvfp4_moe_model(
+                    backend=backend, quant_config=qcfg, intermediate=intermediate
+                )
+                with torch.no_grad():
+                    src.experts.w13_weight.fill_(1)
+                    src.experts.w2_weight.fill_(1)
+                    src.experts.w13_weight_scale.fill_(1.0)
+                    src.experts.w2_weight_scale.fill_(1.0)
+                    src.experts.w13_weight_scale_2.fill_(0.5)
+                    src.experts.w2_weight_scale_2.fill_(0.5)
+                    src.experts.w13_input_scale.fill_(0.25)
+                    src.experts.w2_input_scale.fill_(0.25)
+                src.experts.quant_method.process_weights_after_loading(src.experts)
+                expected_state = {k: v.clone() for k, v in src.state_dict().items()}
+
+                with tempfile.TemporaryDirectory() as directory:
+                    loader_mod.ShardedStateLoader.save_model(src, directory)
+                    dst = self._make_nvfp4_moe_model(
+                        backend=backend, quant_config=qcfg, intermediate=intermediate
+                    )
+                    # Poison uninitialized torch.empty memory with divergent gate/up scales.
+                    with torch.no_grad():
+                        dst.experts.w13_weight_scale_2[:, 0].fill_(0.125)
+                        dst.experts.w13_weight_scale_2[:, 1].fill_(0.5)
+
+                    model_config = SimpleNamespace(
+                        model_path=directory,
+                        revision=None,
+                        dtype=torch.bfloat16,
+                        quantization="modelopt_fp4",
+                        _is_already_quantized=lambda: True,
+                        is_lm_only=False,
+                    )
+                    loader = loader_mod.ShardedStateLoader(
+                        LoadConfig(load_format=LoadFormat.SHARDED_STATE)
+                    )
+                    with (
+                        patch.object(
+                            loader_mod, "_get_quantization_config", return_value=None
+                        ),
+                        patch.object(loader_mod, "_initialize_model", return_value=dst),
+                    ):
+                        loaded = loader.load_model(
+                            model_config=model_config,
+                            device_config=SimpleNamespace(device="cuda"),
+                        )
+                    self.assertFalse(
+                        getattr(loaded.experts, "_w13_scales_folded", False)
+                    )
+                    for name, value in loaded.state_dict().items():
+                        if name in expected_state:
+                            self.assertTrue(
+                                torch.equal(value, expected_state[name]),
+                                f"Mismatch for {name}",
+                            )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_nvfp4_moe_cutedsl_dispatch_validates_loaded_input_scales(self):
+        import sglang.srt.model_loader.loader as loader_mod
+        from sglang.srt.configs.load_config import LoadFormat
+        from sglang.srt.layers.moe import MoeRunnerBackend
+        from sglang.srt.layers.quantization.nvfp4_online import NvFp4OnlineConfig
+        from sglang.srt.runtime_context import get_flags, get_parallel
+        from sglang.srt.utils.device import get_device_capability
+
+        if get_device_capability(0)[0] not in (10, 11, 12):
+            self.skipTest("Blackwell required for FlashInfer CuteDSL NVFP4 MoE")
+
+        qcfg = NvFp4OnlineConfig()
+        backend = MoeRunnerBackend.FLASHINFER_CUTEDSL
+        with (
+            get_parallel().override(
+                tp_rank=0,
+                tp_size=1,
+                pp_rank=0,
+                pp_size=1,
+                moe_ep_size=1,
+                moe_ep_rank=0,
+            ),
+            get_flags().moe.override(runner_backend=backend),
+            patch(
+                "sglang.srt.layers.quantization.modelopt_quant._use_nvfp4_dispatch",
+                return_value=True,
+            ),
+        ):
+            src = self._make_nvfp4_moe_model(backend=backend, quant_config=qcfg)
+            with torch.no_grad():
+                src.experts.w13_weight.fill_(1)
+                src.experts.w2_weight.fill_(1)
+                src.experts.w13_weight_scale.fill_(1.0)
+                src.experts.w2_weight_scale.fill_(1.0)
+                src.experts.w13_weight_scale_2.fill_(0.5)
+                src.experts.w2_weight_scale_2.fill_(0.5)
+                src.experts.w13_input_scale.fill_(0.25)
+                src.experts.w2_input_scale.fill_(0.25)
+            src.experts.quant_method.process_weights_after_loading(src.experts)
+
+            with tempfile.TemporaryDirectory() as directory:
+                loader_mod.ShardedStateLoader.save_model(src, directory)
+                dst = self._make_nvfp4_moe_model(backend=backend, quant_config=qcfg)
+                with torch.no_grad():
+                    dst.experts.w13_input_scale[0].fill_(0.1)
+                    dst.experts.w13_input_scale[1].fill_(0.9)
+
+                model_config = SimpleNamespace(
+                    model_path=directory,
+                    revision=None,
+                    dtype=torch.bfloat16,
+                    quantization="nvfp4_online",
+                    _is_already_quantized=lambda: True,
+                    is_lm_only=False,
+                )
+                loader = loader_mod.ShardedStateLoader(
+                    LoadConfig(load_format=LoadFormat.SHARDED_STATE)
+                )
+                with (
+                    patch.object(
+                        loader_mod, "_get_quantization_config", return_value=None
+                    ),
+                    patch.object(loader_mod, "_initialize_model", return_value=dst),
+                ):
+                    loaded = loader.load_model(
+                        model_config=model_config,
+                        device_config=SimpleNamespace(device="cuda"),
+                    )
+                self.assertTrue(
+                    torch.equal(
+                        loaded.experts.w13_input_scale,
+                        torch.full_like(loaded.experts.w13_input_scale, 0.25),
+                    )
+                )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_modelopt_fp8_linear_sm120_updates_alpha_after_sharded_load(self):
+        import sglang.srt.model_loader.loader as loader_mod
+        from sglang.srt.configs.load_config import LoadFormat
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptFp8LinearMethod,
+        )
+        from sglang.srt.runtime_context import get_parallel
+        from sglang.srt.utils.device import get_device_capability
+
+        if get_device_capability(0)[0] != 12:
+            self.skipTest("SM12x required for sm120_fp8_alpha")
+
+        qcfg = ModelOptFp8Config(is_checkpoint_fp8_serialized=True)
+
+        def make_linear_model():
+            m = nn.Module()
+            m.proj = nn.Module()
+            method = ModelOptFp8LinearMethod(qcfg)
+            with torch.device("cuda"):
+                method.create_weights(
+                    m.proj,
+                    64,
+                    [64],
+                    64,
+                    64,
+                    torch.bfloat16,
+                    weight_loader=lambda *a: None,
+                )
+            m.proj.quant_method = method
+            return m
+
+        with get_parallel().override(tp_rank=0, tp_size=1, pp_rank=0, pp_size=1):
+            src = make_linear_model()
+            with torch.no_grad():
+                src.proj.weight.fill_(1.0)
+                src.proj.weight_scale.fill_(0.5)
+                src.proj.input_scale.fill_(0.25)
+            src.proj.quant_method.process_weights_after_loading(src.proj)
+
+            dst = make_linear_model()
+            with tempfile.TemporaryDirectory() as directory:
+                loader_mod.ShardedStateLoader.save_model(src, directory)
+                model_config = SimpleNamespace(
+                    model_path=directory,
+                    revision=None,
+                    dtype=torch.bfloat16,
+                    quantization="modelopt_fp8",
+                    _is_already_quantized=lambda: True,
+                    is_lm_only=False,
+                )
+                loader = loader_mod.ShardedStateLoader(
+                    LoadConfig(load_format=LoadFormat.SHARDED_STATE)
+                )
+                with (
+                    patch.object(
+                        loader_mod, "_get_quantization_config", return_value=None
+                    ),
+                    patch.object(loader_mod, "_initialize_model", return_value=dst),
+                ):
+                    loaded = loader.load_model(
+                        model_config=model_config,
+                        device_config=SimpleNamespace(device="cuda"),
+                    )
+                torch.testing.assert_close(
+                    loaded.proj.sm120_fp8_alpha.cpu(),
+                    torch.tensor([0.125], dtype=torch.float32),
+                    rtol=0,
+                    atol=0,
+                )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_modelopt_fp8_moe_batch_invariant_refreshes_buffers_after_sharded_load(
+        self,
+    ):
+        from safetensors.torch import save_file
+
+        import sglang.srt.model_loader.loader as loader_mod
+        from sglang.srt.configs.load_config import LoadFormat
+        from sglang.srt.layers.moe import MoeRunnerBackend
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+        from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
+            FlashInferBiLayerState,
+            interleave_w13_gate_up_inplace,
+        )
+        from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp8MoEMethod
+        from sglang.srt.runtime_context import get_parallel
+
+        qcfg = ModelOptFp8Config(is_checkpoint_fp8_serialized=True)
+
+        def make_bi_model():
+            m = nn.Module()
+            layer = m.experts = nn.Module()
+            layer.moe_runner_config = MoeRunnerConfig(is_gated=True)
+            layer.intermediate_size_per_partition = 16
+            method = ModelOptFp8MoEMethod(qcfg)
+            method.moe_runner_config = layer.moe_runner_config
+            method._moe_runner_backend = MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT
+            method._bi_state = FlashInferBiLayerState("fp8_per_tensor")
+            with torch.device("cuda"):
+                method.create_weights(
+                    layer=layer,
+                    num_experts=2,
+                    hidden_size=32,
+                    intermediate_size_per_partition=16,
+                    params_dtype=torch.bfloat16,
+                )
+            layer.quant_method = method
+            return m
+
+        with get_parallel().override(
+            tp_rank=0, tp_size=1, pp_rank=0, pp_size=1, moe_ep_size=1, moe_ep_rank=0
+        ):
+            src = make_bi_model()
+            with torch.no_grad():
+                src.experts.w13_weight.copy_(
+                    torch.arange(32, device="cuda", dtype=torch.float32)
+                    .view(1, 32, 1)
+                    .expand(2, 32, 32)
+                    .to(torch.float8_e4m3fn)
+                )
+                src.experts.w2_weight.fill_(1.0)
+                src.experts.w13_weight_scale.fill_(0.5)
+                src.experts.w2_weight_scale.copy_(
+                    torch.tensor([0.25, 0.75], device="cuda")
+                )
+                src.experts.w13_input_scale.fill_(0.125)
+                src.experts.w2_input_scale.fill_(0.25)
+            src.experts.quant_method.process_weights_after_loading(src.experts)
+            expected_w13 = src.experts.w13_weight.clone()
+
+            dst = make_bi_model()
+            with tempfile.TemporaryDirectory() as directory:
+                loader_mod.ShardedStateLoader.save_model(src, directory)
+                model_config = SimpleNamespace(
+                    model_path=directory,
+                    revision=None,
+                    dtype=torch.bfloat16,
+                    quantization="modelopt_fp8",
+                    _is_already_quantized=lambda: True,
+                    is_lm_only=False,
+                )
+                loader = loader_mod.ShardedStateLoader(
+                    LoadConfig(load_format=LoadFormat.SHARDED_STATE)
+                )
+                with (
+                    patch.object(
+                        loader_mod, "_get_quantization_config", return_value=None
+                    ),
+                    patch.object(loader_mod, "_initialize_model", return_value=dst),
+                ):
+                    loaded = loader.load_model(
+                        model_config=model_config,
+                        device_config=SimpleNamespace(device="cuda"),
+                    )
+
+                self.assertTrue(torch.equal(loaded.experts.w13_weight, expected_w13))
+                torch.testing.assert_close(
+                    loaded.experts._fi_bi_s_w1.cpu(),
+                    torch.tensor([0.5, 0.5], dtype=torch.float32),
+                    rtol=0,
+                    atol=0,
+                )
+                torch.testing.assert_close(
+                    loaded.experts._fi_bi_s_w2.cpu(),
+                    torch.tensor([0.25, 0.75], dtype=torch.float32),
+                    rtol=0,
+                    atol=0,
+                )
+                torch.testing.assert_close(
+                    loaded.experts._fi_bi_s_x.cpu(),
+                    torch.tensor([0.125], dtype=torch.float32),
+                    rtol=0,
+                    atol=0,
+                )
+                torch.testing.assert_close(
+                    loaded.experts._fi_bi_m_x.cpu(),
+                    torch.tensor([8.0], dtype=torch.float32),
+                    rtol=0,
+                    atol=0,
+                )
+                torch.testing.assert_close(
+                    loaded.experts._fi_bi_s_inter.cpu(),
+                    torch.tensor([0.25], dtype=torch.float32),
+                    rtol=0,
+                    atol=0,
+                )
+                torch.testing.assert_close(
+                    loaded.experts._fi_bi_m_inter.cpu(),
+                    torch.tensor([4.0], dtype=torch.float32),
+                    rtol=0,
+                    atol=0,
+                )
+
+                # reload_weights must refresh _fi_bi_* buffers without double-interleaving.
+                new_state = {k: v.clone() for k, v in src.state_dict().items()}
+                raw_w13 = (
+                    (torch.arange(32, device="cuda", dtype=torch.float32) + 1)
+                    .view(1, 32, 1)
+                    .expand(2, 32, 32)
+                    .to(torch.float8_e4m3fn)
+                    .clone()
+                )
+                expected_reloaded_w13 = raw_w13.clone()
+                interleave_w13_gate_up_inplace(expected_reloaded_w13)
+                new_state["experts.w13_weight"] = expected_reloaded_w13
+                new_state["experts.w13_input_scale"] = torch.tensor(
+                    0.5, device="cuda", dtype=torch.float32
+                )
+                save_file(
+                    new_state,
+                    str(Path(directory) / "model-rank-0-part-0.safetensors"),
+                )
+                loader.reload_weights(loaded, model_config)
+                self.assertTrue(
+                    torch.equal(loaded.experts.w13_weight, expected_reloaded_w13)
+                )
+                torch.testing.assert_close(
+                    loaded.experts._fi_bi_s_x.cpu(),
+                    torch.tensor([0.5], dtype=torch.float32),
+                    rtol=0,
+                    atol=0,
+                )
+                torch.testing.assert_close(
+                    loaded.experts._fi_bi_m_x.cpu(),
+                    torch.tensor([2.0], dtype=torch.float32),
+                    rtol=0,
+                    atol=0,
+                )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_nvfp4_moe_batch_invariant_refreshes_buffers_after_sharded_load(
+        self,
+    ):
+        from safetensors.torch import save_file
+
+        import sglang.srt.model_loader.loader as loader_mod
+        from sglang.srt.configs.load_config import LoadFormat
+        from sglang.srt.layers.moe import MoeRunnerBackend
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+        from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
+            FlashInferBiLayerState,
+        )
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptNvFp4FusedMoEMethod,
+        )
+        from sglang.srt.runtime_context import get_parallel
+
+        qcfg = ModelOptFp4Config.from_config(
+            {
+                "quant_method": "modelopt",
+                "quant_algo": "NVFP4",
+                "group_size": 16,
+                "exclude_modules": [],
+            }
+        )
+
+        def make_bi_nvfp4_model():
+            m = nn.Module()
+            layer = m.experts = nn.Module()
+            layer.num_experts = 4
+            layer.num_local_experts = 4
+            layer.moe_ep_rank = 0
+            layer.moe_ep_size = 1
+            layer.hidden_size = 128
+            layer.intermediate_size_per_partition = 64
+            layer.moe_runner_config = MoeRunnerConfig(is_gated=True)
+            layer.dispatcher = SimpleNamespace(set_quant_config=lambda cfg: None)
+            method = ModelOptNvFp4FusedMoEMethod(qcfg)
+            method.moe_runner_config = layer.moe_runner_config
+            method._moe_runner_backend = MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT
+            method._bi_state = FlashInferBiLayerState("nvfp4_static")
+            with torch.device("cuda"):
+                method.create_weights(
+                    layer=layer,
+                    num_experts=4,
+                    hidden_size=128,
+                    intermediate_size_per_partition=64,
+                    params_dtype=torch.bfloat16,
+                )
+            layer.quant_method = method
+            return m
+
+        with get_parallel().override(
+            tp_rank=0, tp_size=1, pp_rank=0, pp_size=1, moe_ep_size=1, moe_ep_rank=0
+        ):
+            src = make_bi_nvfp4_model()
+            with torch.no_grad():
+                src.experts.w13_weight[:, :64, :].fill_(0x11)
+                src.experts.w13_weight[:, 64:, :].fill_(0x22)
+                src.experts.w2_weight.fill_(0x33)
+                src.experts.w13_weight_scale.fill_(1.0)
+                src.experts.w2_weight_scale.fill_(1.0)
+                src.experts.w13_weight_scale_2.fill_(0.5)
+                src.experts.w2_weight_scale_2.fill_(0.25)
+                src.experts.w13_input_scale.fill_(0.125)
+                src.experts.w2_input_scale.fill_(0.25)
+            src.experts.quant_method.process_weights_after_loading(src.experts)
+            expected_w13 = src.experts.w13_weight.clone()
+            expected_w13_sf = src.experts._fi_bi_w13_sf.clone()
+            expected_w2_sf = src.experts._fi_bi_w2_sf.clone()
+
+            dst = make_bi_nvfp4_model()
+            with torch.no_grad():
+                # Poison uninitialized scales; prepare must not fail on NaN/0 scales.
+                dst.experts.w13_weight_scale_2.fill_(float("nan"))
+                dst.experts.w2_weight_scale_2.fill_(float("nan"))
+                dst.experts.w2_input_scale.fill_(0.0)
+
+            with tempfile.TemporaryDirectory() as directory:
+                loader_mod.ShardedStateLoader.save_model(src, directory)
+                model_config = SimpleNamespace(
+                    model_path=directory,
+                    revision=None,
+                    dtype=torch.bfloat16,
+                    quantization="modelopt_fp4",
+                    _is_already_quantized=lambda: True,
+                    is_lm_only=False,
+                )
+                loader = loader_mod.ShardedStateLoader(
+                    LoadConfig(load_format=LoadFormat.SHARDED_STATE)
+                )
+                with (
+                    patch.object(
+                        loader_mod, "_get_quantization_config", return_value=None
+                    ),
+                    patch.object(loader_mod, "_initialize_model", return_value=dst),
+                ):
+                    loaded = loader.load_model(
+                        model_config=model_config,
+                        device_config=SimpleNamespace(device="cuda"),
+                    )
+
+                self.assertTrue(torch.equal(loaded.experts.w13_weight, expected_w13))
+                self.assertTrue(
+                    torch.equal(loaded.experts._fi_bi_w13_sf, expected_w13_sf)
+                )
+                self.assertTrue(
+                    torch.equal(loaded.experts._fi_bi_w2_sf, expected_w2_sf)
+                )
+                torch.testing.assert_close(
+                    loaded.experts._fi_bi_g1.cpu(),
+                    torch.full((4,), 0.5, dtype=torch.float32),
+                    rtol=0,
+                    atol=0,
+                )
+                torch.testing.assert_close(
+                    loaded.experts._fi_bi_g2.cpu(),
+                    torch.full((4,), 0.25, dtype=torch.float32),
+                    rtol=0,
+                    atol=0,
+                )
+                torch.testing.assert_close(
+                    loaded.experts._fi_bi_a2_scale.cpu(),
+                    torch.full((4,), 0.25, dtype=torch.float32),
+                    rtol=0,
+                    atol=0,
+                )
+                torch.testing.assert_close(
+                    loaded.experts._fi_bi_a2_gscale.cpu(),
+                    torch.full((4,), 4.0, dtype=torch.float32),
+                    rtol=0,
+                    atol=0,
+                )
+
+                # reload_weights must refresh _fi_bi_* buffers without re-swapping w13_weight.
+                new_state = {
+                    k: v.clone().contiguous() for k, v in loaded.state_dict().items()
+                }
+                new_state["experts.w13_weight_scale_2"].fill_(1.0)
+                new_state["experts.w2_weight_scale_2"].fill_(0.5)
+                new_state["experts.w2_input_scale"].fill_(0.5)
+                save_file(
+                    new_state,
+                    str(Path(directory) / "model-rank-0-part-0.safetensors"),
+                )
+                loader.reload_weights(loaded, model_config)
+                self.assertTrue(torch.equal(loaded.experts.w13_weight, expected_w13))
+                torch.testing.assert_close(
+                    loaded.experts._fi_bi_g1.cpu(),
+                    torch.full((4,), 1.0, dtype=torch.float32),
+                    rtol=0,
+                    atol=0,
+                )
+                torch.testing.assert_close(
+                    loaded.experts._fi_bi_g2.cpu(),
+                    torch.full((4,), 0.5, dtype=torch.float32),
+                    rtol=0,
+                    atol=0,
+                )
+                torch.testing.assert_close(
+                    loaded.experts._fi_bi_a2_scale.cpu(),
+                    torch.full((4,), 0.5, dtype=torch.float32),
+                    rtol=0,
+                    atol=0,
+                )
+                torch.testing.assert_close(
+                    loaded.experts._fi_bi_a2_gscale.cpu(),
+                    torch.full((4,), 2.0, dtype=torch.float32),
+                    rtol=0,
+                    atol=0,
+                )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_nvfp4_moe_megamoe_defers_input_norm_const_until_after_sharded_load(
+        self,
+    ):
+        from safetensors.torch import save_file
+
+        import sglang.srt.model_loader.loader as loader_mod
+        from sglang.srt.configs.load_config import LoadFormat
+        from sglang.srt.layers.moe import MoeA2ABackend, MoeRunnerBackend
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptNvFp4FusedMoEMethod,
+        )
+        from sglang.srt.runtime_context import get_flags, get_parallel
+
+        qcfg = ModelOptFp4Config.from_config(
+            {
+                "quant_method": "modelopt",
+                "quant_algo": "NVFP4",
+                "group_size": 16,
+                "exclude_modules": [],
+            }
+        )
+
+        def make_megamoe_model():
+            m = nn.Module()
+            layer = m.experts = nn.Module()
+            layer.num_experts = 4
+            layer.num_local_experts = 4
+            layer.moe_ep_rank = 0
+            layer.moe_ep_size = 1
+            layer.hidden_size = 128
+            layer.intermediate_size_per_partition = 128
+            layer.moe_runner_config = MoeRunnerConfig(is_gated=True)
+            layer.dispatcher = SimpleNamespace(set_quant_config=lambda cfg: None)
+            method = ModelOptNvFp4FusedMoEMethod(qcfg)
+            method.moe_runner_config = layer.moe_runner_config
+            with torch.device("cuda"):
+                method.create_weights(
+                    layer=layer,
+                    num_experts=4,
+                    hidden_size=128,
+                    intermediate_size_per_partition=128,
+                    params_dtype=torch.bfloat16,
+                )
+            layer.quant_method = method
+            return m
+
+        with (
+            get_parallel().override(
+                tp_rank=0,
+                tp_size=1,
+                pp_rank=0,
+                pp_size=1,
+                moe_ep_size=1,
+                moe_ep_rank=0,
+            ),
+            get_flags().moe.override(
+                runner_backend=MoeRunnerBackend.FLASHINFER_MEGAMOE,
+                a2a_backend=MoeA2ABackend.NONE,
+            ),
+        ):
+            src = make_megamoe_model()
+            with torch.no_grad():
+                src.experts.w13_weight.fill_(1)
+                src.experts.w2_weight.fill_(1)
+                src.experts.w13_weight_scale.fill_(1.0)
+                src.experts.w2_weight_scale.fill_(1.0)
+                src.experts.w13_weight_scale_2.fill_(0.5)
+                src.experts.w2_weight_scale_2.fill_(0.5)
+                src.experts.w13_input_scale.fill_(0.25)
+                src.experts.w2_input_scale.fill_(0.25)
+            src.experts.quant_method.process_weights_after_loading(src.experts)
+            self.assertEqual(src.experts._flashinfer_megamoe_input_norm_const, 4.0)
+
+            dst = make_megamoe_model()
+            with torch.no_grad():
+                # Poison uninitialized weights/scales; prepare must not fail or cache them.
+                dst.experts.w13_weight_scale_2[:, 0].fill_(0.125)
+                dst.experts.w13_weight_scale_2[:, 1].fill_(0.5)
+                dst.experts.w13_input_scale.fill_(0.0)
+
+            with tempfile.TemporaryDirectory() as directory:
+                loader_mod.ShardedStateLoader.save_model(src, directory)
+                model_config = SimpleNamespace(
+                    model_path=directory,
+                    revision=None,
+                    dtype=torch.bfloat16,
+                    quantization="modelopt_fp4",
+                    _is_already_quantized=lambda: True,
+                    is_lm_only=False,
+                )
+                loader = loader_mod.ShardedStateLoader(
+                    LoadConfig(load_format=LoadFormat.SHARDED_STATE)
+                )
+                with (
+                    patch.object(
+                        loader_mod, "_get_quantization_config", return_value=None
+                    ),
+                    patch.object(loader_mod, "_initialize_model", return_value=dst),
+                ):
+                    loaded = loader.load_model(
+                        model_config=model_config,
+                        device_config=SimpleNamespace(device="cuda"),
+                    )
+                self.assertEqual(
+                    loaded.experts._flashinfer_megamoe_input_norm_const, 4.0
+                )
+
+                # Once MegaMOE graph/layer state exists, reload_weights enforces matching norm const.
+                loaded.experts._flashinfer_megamoe_layer = object()
+                changed_state = {
+                    k: v.clone().contiguous() for k, v in loaded.state_dict().items()
+                }
+                changed_state["experts.w13_input_scale_quant"] = torch.tensor(
+                    8.0, device="cuda", dtype=torch.float32
+                )
+                save_file(
+                    changed_state,
+                    str(Path(directory) / "model-rank-0-part-0.safetensors"),
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "unchanged input activation scale"
+                ):
+                    loader.reload_weights(loaded, model_config)
+
+
 if __name__ == "__main__":
     unittest.main()

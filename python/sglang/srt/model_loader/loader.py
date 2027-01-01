@@ -483,6 +483,28 @@ def _modules_with_quant_method(model: nn.Module):
             yield module, quant_method
 
 
+def _prepare_weights_for_processed_loading(
+    module: nn.Module, quant_method: Any
+) -> None:
+    if isinstance(quant_method, QuantizeMethodBase):
+        quant_method.prepare_weights_for_processed_loading(module)
+    else:
+        quant_method.process_weights_after_loading(module)
+
+
+def _finalize_processed_weights_after_loading(
+    model: nn.Module, target_device: Optional[torch.device] = None
+) -> None:
+    for _, module in model.named_modules():
+        quant_method = getattr(module, "quant_method", None)
+        if isinstance(quant_method, QuantizeMethodBase):
+            if target_device is not None:
+                with device_loading_context(module, target_device):
+                    quant_method.finalize_processed_weights_after_loading(module)
+            else:
+                quant_method.finalize_processed_weights_after_loading(module)
+
+
 class BaseModelLoader(ABC):
     """Base class for model loaders."""
 
@@ -2049,7 +2071,7 @@ class ShardedStateLoader(BaseModelLoader):
                             name: module.get_parameter(name).shape
                             for name in ("w13_weight", "w2_weight")
                         }
-                    quant_method.process_weights_after_loading(module)
+                    _prepare_weights_for_processed_loading(module, quant_method)
                     if modelopt_fp8_triton:
                         # Old Triton shards have no intermediate padding. Only
                         # record weights whose physical layout actually changed.
@@ -2141,6 +2163,7 @@ class ShardedStateLoader(BaseModelLoader):
             raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
 
         post_load_weights(model)
+        _finalize_processed_weights_after_loading(model)
 
     def reload_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
         """Reload pre-sharded safetensors weights into an existing model in place."""
@@ -2202,7 +2225,7 @@ class ShardedStateLoader(BaseModelLoader):
                 part_idx += 1
                 total_size = 0
                 state_dict_part = {}
-            state_dict_part[key] = tensor
+            state_dict_part[key] = tensor.contiguous()
             total_size += param_size
         if len(state_dict_part) > 0:
             filename = pattern.format(rank=rank, part=part_idx)
@@ -3015,7 +3038,7 @@ class PreshardedModelLoader(DefaultModelLoader):
                 quant_method = getattr(module, "quant_method", None)
                 if quant_method is not None:
                     with device_loading_context(module, target_device):
-                        quant_method.process_weights_after_loading(module)
+                        _prepare_weights_for_processed_loading(module, quant_method)
 
             rank, _ = self._world_rank_and_size()
             with open(os.path.join(presharded_dir, self.CHECKSUM_FILENAME)) as f:
@@ -3073,6 +3096,7 @@ class PreshardedModelLoader(DefaultModelLoader):
                 )
 
             self._rebind_parameter_aliases(model)
+            _finalize_processed_weights_after_loading(model, target_device)
 
             if self._verify_on_load:
                 self._verify_rank_checksum(verify_hashes, plan, rank, presharded_dir)
@@ -4055,7 +4079,7 @@ class RemoteModelLoader(BaseModelLoader):
         for _, module in model.named_modules():
             quant_method = getattr(module, "quant_method", None)
             if quant_method is not None:
-                quant_method.process_weights_after_loading(module)
+                _prepare_weights_for_processed_loading(module, quant_method)
         weights_iterator = self._get_weights_iterator_kv(client)
         state_dict = ShardedStateLoader._filter_subtensors(model.state_dict())
         skipped_vision_prefixes = _skipped_vision_weight_prefixes(
@@ -4085,6 +4109,7 @@ class RemoteModelLoader(BaseModelLoader):
             raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
 
         post_load_weights(model)
+        _finalize_processed_weights_after_loading(model)
 
     def _load_model_from_remote_fs(
         self, model, client, model_config: ModelConfig, device_config: DeviceConfig
