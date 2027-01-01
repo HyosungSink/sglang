@@ -220,10 +220,19 @@ def _fake_int8_init_routing_permuted(
     )
 
 
-def _all_reduce_with_peer(peer_val: int):
+def _all_reduce_with_peer(
+    peer_val: int,
+    *,
+    sent: list[int] | None = None,
+    expected_group=None,
+):
     """Simulate a 2-rank all_reduce combining local tensor with peer_val under op."""
 
     def _fn(tensor: torch.Tensor, op=dist.ReduceOp.SUM, group=None):
+        if expected_group is not None and group is not expected_group:
+            raise AssertionError(f"expected group {expected_group!r}, got {group!r}")
+        if sent is not None:
+            sent.append(int(tensor.item()))
         if op == dist.ReduceOp.MIN:
             tensor.clamp_(max=peer_val)
         elif op == dist.ReduceOp.MAX:
@@ -352,7 +361,7 @@ class TestPlannerZeroCollectiveGates(CustomTestCase):
             for row_sizes, expected_k, expected_q in (
                 ([2049, 2049, 1, 0], 2, 1025),
                 ([8192, 8192, 8192, 8192], 2, 4096),
-                ([12288, 12288, 12288, 12288], 3, 4096),
+                ([8194, 8194, 8192, 0], 3, 2732),
                 ([20001, 20001, 20001, 20001], 4, 5001),
             ):
                 with (
@@ -418,7 +427,7 @@ class TestMicrobatchPipelineParity(CustomTestCase):
         ]
         rank_ref_int8 = [_ref_int8_quant(x) for x, _, _ in rank_inputs]
 
-        def _score_chunk(dispatch_out, rank_idx: int, chunk_idx: int) -> torch.Tensor:
+        def _validate_chunk_payload(dispatch_out, chunk_idx: int) -> None:
             ids = dispatch_out.topk_ids
             weights = dispatch_out.topk_weights
             self.assertEqual(ids.dtype, torch.int32)
@@ -463,12 +472,17 @@ class TestMicrobatchPipelineParity(CustomTestCase):
                     self.assertTrue((pad_ids == num_experts).all())
                     self.assertEqual(float(pad_w.abs().sum()), 0.0)
 
-            x_val = dispatch_out.hidden_states.float()
             if dispatch_out.quant_mode == INT8_QUANT_MODE:
                 self.assertEqual(dispatch_out.hidden_states.dtype, torch.int8)
-                x_val = x_val * dispatch_out.hidden_states_scale.unsqueeze(-1)
             else:
                 self.assertIsNone(dispatch_out.hidden_states_scale)
+
+        def _score_chunk(dispatch_out, rank_idx: int) -> torch.Tensor:
+            ids = dispatch_out.topk_ids
+            weights = dispatch_out.topk_weights
+            x_val = dispatch_out.hidden_states.float()
+            if dispatch_out.quant_mode == INT8_QUANT_MODE:
+                x_val = x_val * dispatch_out.hidden_states_scale.unsqueeze(-1)
 
             first = rank_idx * (num_experts // 2)
             last = first + (num_experts // 2)
@@ -527,9 +541,16 @@ class TestMicrobatchPipelineParity(CustomTestCase):
                 rs_idx = [0]
                 core_idx = [0]
                 ag_event_indices: list[int] = []
+                rs_entry_offsets: list[int] = []
                 r1_contribs: list[torch.Tensor] = []
 
                 def _fake_all_gather(dst, src, group=None):
+                    comm_s = fake_npu.comm_streams[0]
+                    # comm_s must wait on main_s's latest prep event before gathering.
+                    self.assertIs(
+                        comm_s.waited_events[-1],
+                        fake_npu.main_stream.recorded_events[-1],
+                    )
                     if dst.dtype == torch.float32 and dst.shape[1] == meta_cols:
                         i = ag_p_idx[0]
                         ag_p_idx[0] += 1
@@ -537,9 +558,7 @@ class TestMicrobatchPipelineParity(CustomTestCase):
                         # Packed fp32 metadata must stay finite (catches pad_id=-1 NaN).
                         self.assertTrue(torch.isfinite(src).all())
                         self.assertTrue(torch.isfinite(peer).all())
-                        ag_event_indices.append(
-                            len(fake_npu.comm_streams[0].recorded_events)
-                        )
+                        ag_event_indices.append(len(comm_s.recorded_events))
                     else:
                         i = ag_q_idx[0]
                         ag_q_idx[0] += 1
@@ -548,6 +567,13 @@ class TestMicrobatchPipelineParity(CustomTestCase):
                     dst[q_len:].copy_(peer)
 
                 def _fake_reduce_scatter(out, full, group=None):
+                    comm_s = fake_npu.comm_streams[0]
+                    # comm_s must wait on main_s's latest compute event before scattering.
+                    self.assertIs(
+                        comm_s.waited_events[-1],
+                        fake_npu.main_stream.recorded_events[-1],
+                    )
+                    rs_entry_offsets.append(len(comm_s.recorded_events))
                     i = rs_idx[0]
                     rs_idx[0] += 1
                     out.copy_(full[:q_len] + r1_contribs[i][:q_len])
@@ -560,10 +586,9 @@ class TestMicrobatchPipelineParity(CustomTestCase):
                         ag_event_indices[i]
                     ]
                     self.assertIs(fake_npu.main_stream.waited_events[-1], ev_ag_i)
-                    r1_contribs.append(
-                        _score_chunk(dispatch_out, rank_idx=1, chunk_idx=i)
-                    )
-                    return _score_chunk(dispatch_out, rank_idx=0, chunk_idx=i)
+                    _validate_chunk_payload(dispatch_out, i)
+                    r1_contribs.append(_score_chunk(dispatch_out, rank_idx=1))
+                    return _score_chunk(dispatch_out, rank_idx=0)
 
                 layer = _StubExpertsLayer(dispatcher, core_fn=_core_fn)
                 shared_calls = [0]
@@ -614,12 +639,15 @@ class TestMicrobatchPipelineParity(CustomTestCase):
                     self.assertEqual(shared_calls[0], 1)
                     torch.testing.assert_close(got, ref, rtol=1e-2, atol=1e-2)
 
-                    # Current layer must order main_s after the final ReduceScatter
-                    # event on comm_s even with no subsequent layer.
+                    # Current layer must record prev_ev after the final ReduceScatter
+                    # enqueue and order main_s after it even with no subsequent layer.
                     comm_s = fake_npu.comm_streams[0]
                     prev_ev = am._get_prev_rs_events().get(0)
                     self.assertIsNotNone(prev_ev)
                     self.assertIs(prev_ev.stream, comm_s)
+                    self.assertIn(
+                        prev_ev, comm_s.recorded_events[rs_entry_offsets[-1] :]
+                    )
                     self.assertIs(prev_ev, comm_s.recorded_events[-1])
                     self.assertIs(fake_npu.main_stream.waited_events[-1], prev_ev)
                     self.assertEqual(prev_ev.synced, 0)
@@ -627,6 +655,7 @@ class TestMicrobatchPipelineParity(CustomTestCase):
                     # Next eligible layer synchronizes prev_ev before launching chunks.
                     ag_q_idx[0] = ag_p_idx[0] = rs_idx[0] = core_idx[0] = 0
                     ag_event_indices.clear()
+                    rs_entry_offsets.clear()
                     r1_contribs.clear()
                     am._execute_microbatch_pipeline(
                         layer=layer,
@@ -723,13 +752,19 @@ class TestSdmaCacheAndContextLifecycle(CustomTestCase):
             dispatcher.tp_coordinator = coordinator
             dispatcher.tp_group = coordinator.device_group
 
-            # Verify MIN reduction on coordinator.cpu_group catches peer=0 veto.
+            # Verify MIN reduction uses coordinator.cpu_group and catches peer=0 veto.
+            gloo_votes: list[int] = []
             with patch.object(
-                am.dist, "all_reduce", side_effect=_all_reduce_with_peer(0)
+                am.dist,
+                "all_reduce",
+                side_effect=_all_reduce_with_peer(
+                    0, sent=gloo_votes, expected_group=coordinator.cpu_group
+                ),
             ):
                 self.assertFalse(
                     am._all_ranks_agree(True, dispatcher, torch.device("cpu"))
                 )
+            self.assertEqual(gloo_votes, [1])
 
             with patch.dict(os.environ, {"HCCL_OP_EXPANSION_MODE": "AIV"}):
                 self.assertFalse(
@@ -869,6 +904,7 @@ class TestDeepSeekShortcutInvariants(CustomTestCase):
                 moe.shared_calls = 0
                 experts.seen_topk_ids.clear()
                 planner_calls = [0]
+                votes_sent: list[int] = []
 
                 def _counting_plan(layer, hs):
                     planner_calls[0] += 1
@@ -889,7 +925,9 @@ class TestDeepSeekShortcutInvariants(CustomTestCase):
                         patch.object(
                             am.dist,
                             "all_reduce",
-                            side_effect=_all_reduce_with_peer(peer_val),
+                            side_effect=_all_reduce_with_peer(
+                                peer_val, sent=votes_sent
+                            ),
                         ),
                         patch.object(
                             am,
@@ -903,6 +941,7 @@ class TestDeepSeekShortcutInvariants(CustomTestCase):
                         hook_handle.remove()
 
                 torch.testing.assert_close(veto_out, torch.full_like(x, 6.0))
+                self.assertEqual(votes_sent, [0] if use_hook else [1])
                 self.assertEqual(gate.calls, 1)
                 self.assertEqual(moe.shared_calls, 1)
                 self.assertEqual(planner_calls[0], 1)
