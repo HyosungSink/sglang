@@ -1,9 +1,12 @@
 """Invariants for Ascend A2 AllGather SDMA microbatch MoE prefill.
 
-Guards init-static A2 gating, zero-collective planner exclusions, uneven INT8
-(with non-trivial routing permutation) and BF16 microbatch numerical parity
-against full-batch execution, DeepSeek single-routing veto and nested-hook
-isolation, GroupCoordinator teardown cache eviction, and stream-unwind safety.
+Guards init-static A2 gating, zero-collective planner exclusions and ceiling
+chunk sizing, uneven INT8 (non-involution routing permutation, byte-exact scale
+and INT8 restoration, finite bit-packed metadata, input-derived padding
+sentinels) and BF16 microbatch parity, per-chunk and final ReduceScatter stream
+ordering, BaseException unwind stream-join and prev_rs cleanup, real
+GroupCoordinator teardown cache eviction, and DeepSeek single-routing peer/hook
+veto, nested-hook isolation, and reachable idle-rank collective participation.
 """
 
 import os
@@ -16,6 +19,8 @@ import torch
 import torch.distributed as dist
 from torch.overrides import TorchFunctionMode
 
+from sglang.kernels.fused_op import get_fused_op_backend, set_fused_op_backend
+from sglang.kernels.spec import KernelBackend
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.hardware_backend.npu.moe import allgather_microbatch as am
 from sglang.srt.hardware_backend.npu.moe.routing import INT8_QUANT_MODE
@@ -23,6 +28,7 @@ from sglang.srt.layers.moe.token_dispatcher import ascend_ops as disp
 from sglang.srt.layers.moe.token_dispatcher.ascend_ops import AscendOpsDispatcher
 from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
 from sglang.srt.layers.moe.utils import AscendOpsConfig
+from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
@@ -60,11 +66,14 @@ class _FakeStream:
     def __init__(self, name: str, *, fail_wait_stream: bool = False):
         self.name = name
         self.fail_wait_stream = fail_wait_stream
+        self.recorded_events: list[_FakeEvent] = []
         self.waited_events: list[_FakeEvent] = []
         self.joined_streams: list[_FakeStream] = []
 
     def record_event(self) -> _FakeEvent:
-        return _FakeEvent(self)
+        ev = _FakeEvent(self)
+        self.recorded_events.append(ev)
+        return ev
 
     def wait_event(self, event: _FakeEvent) -> None:
         self.waited_events.append(event)
@@ -138,10 +147,7 @@ def _build_dispatcher(
             "get_parallel",
             return_value=_parallel(tp_size=tp_size, ep_size=ep_size, tp_group=tp_group),
         ),
-        patch(
-            "sglang.srt.hardware_backend.npu.utils.is_npu_a2",
-            return_value=is_a2,
-        ),
+        patch("sglang.srt.hardware_backend.npu.utils.is_npu_a2", return_value=is_a2),
         _NpuAllocationsOnCpu(),
     ):
         return AscendOpsDispatcher(cfg, ops)
@@ -164,15 +170,24 @@ class _StubExpertsLayer(torch.nn.Module):
             no_combine=False, apply_router_weight_on_input=False
         )
         self._core_fn = core_fn
+        self.seen_topk_ids: list[torch.Tensor] = []
 
     def run_moe_core(self, *, dispatch_output):
         return SimpleNamespace(hidden_states=self._core_fn(dispatch_output))
 
     def forward(self, hidden_states, topk_output):
+        self.seen_topk_ids.append(topk_output.topk_ids.clone())
         out = am.try_run_allgather_microbatch(self, hidden_states, topk_output)
         if out is not None:
             return out
         return hidden_states.clone()
+
+
+def _ref_int8_quant(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    x_f = x.float()
+    scale = x_f.abs().amax(dim=-1).clamp(min=1e-6) / 127.0
+    q = torch.round(x_f / scale.unsqueeze(-1)).clamp(-127, 127).to(torch.int8)
+    return q, scale
 
 
 def _fake_int8_init_routing_permuted(
@@ -186,14 +201,16 @@ def _fake_int8_init_routing_permuted(
     active_expert_range: list[int],
     quant_mode: int,
 ):
-    """Quantize rows per-token and reverse row order to verify index_select restoration."""
+    """Quantize per-token and apply a non-involution cycle (perm != inv_perm for n>=3)."""
+    if row_idx_type != 0:
+        raise AssertionError(f"expected row_idx_type=0, got {row_idx_type}")
+    if quant_mode != INT8_QUANT_MODE:
+        raise AssertionError(f"expected quant_mode={INT8_QUANT_MODE}, got {quant_mode}")
     n = x_i.shape[0]
-    x_f = x_i.float()
-    max_abs = x_f.abs().amax(dim=-1).clamp(min=1e-6)
-    scale = max_abs / 127.0
-    q = torch.round(x_f / scale.unsqueeze(-1)).clamp(-127, 127).to(torch.int8)
-    # Reverse rows so skipping index_select(0, row_idx) produces wrong outputs.
-    perm = torch.arange(n - 1, -1, -1, dtype=torch.int64, device=x_i.device)
+    q, scale = _ref_int8_quant(x_i)
+    # Cyclic shift [n-1, 0, 1, ...] has distinct inverse [1, 2, ..., 0] for n >= 3,
+    # catching both a missing gather and an inverted row_idx.argsort() gather.
+    perm = (torch.arange(n, dtype=torch.int64, device=x_i.device) - 1) % n
     inv_perm = torch.argsort(perm)
     return (
         q.index_select(0, perm),
@@ -201,6 +218,24 @@ def _fake_int8_init_routing_permuted(
         torch.tensor([n], dtype=torch.int32),
         scale.index_select(0, perm),
     )
+
+
+def _all_reduce_with_peer(peer_val: int):
+    """Simulate a 2-rank all_reduce combining local tensor with peer_val under op."""
+
+    def _fn(tensor: torch.Tensor, op=dist.ReduceOp.SUM, group=None):
+        if op == dist.ReduceOp.MIN:
+            tensor.clamp_(max=peer_val)
+        elif op == dist.ReduceOp.MAX:
+            tensor.clamp_(min=peer_val)
+        else:
+            raise AssertionError(f"unexpected ReduceOp: {op}")
+
+    return _fn
+
+
+class _CancelSignal(BaseException):
+    """Test-local BaseException subclass (not Exception) to verify unwind scope."""
 
 
 class TestDispatcherSupportGate(CustomTestCase):
@@ -216,10 +251,7 @@ class TestDispatcherSupportGate(CustomTestCase):
                 prefill=prefill, tp_size=tp_size, ep_size=ep_size, is_a2=is_a2
             ):
                 dispatcher = _build_dispatcher(
-                    prefill=prefill,
-                    tp_size=tp_size,
-                    ep_size=ep_size,
-                    is_a2=is_a2,
+                    prefill=prefill, tp_size=tp_size, ep_size=ep_size, is_a2=is_a2
                 )
                 self.assertEqual(dispatcher.allgather_microbatch_supported, expected)
 
@@ -244,51 +276,67 @@ class TestPlannerZeroCollectiveGates(CustomTestCase):
             raise AssertionError("unexpected collective on zero-collective gate")
 
         fake_npu = _FakeNpu(capturing=False)
+        dense = [4096, 4096, 4096, 4096]
         with (
             patch.object(am.torch, "npu", fake_npu, create=True),
             patch.object(am.dist, "get_world_size", return_value=4),
             patch.object(am.dist, "all_reduce", side_effect=_forbid_collective),
-            patch.object(am, "is_in_prefill_graph_scope", return_value=False),
-            patch.object(am, "is_in_breakable_cuda_graph", return_value=False),
-            patch.object(am, "is_in_tc_piecewise_cuda_graph", return_value=False),
         ):
-            # 1. Decode (not extend)
-            with (
-                patch.object(am, "get_is_extend_in_batch", return_value=False),
-                get_forward().scoped(ascend_allgather_row_sizes=[4096] * 4),
-            ):
-                self.assertIsNone(am._plan_dense_prefill(layer, x))
-
-            # 2. Stream capture active
-            fake_npu.capturing = True
-            with (
-                patch.object(am, "get_is_extend_in_batch", return_value=True),
-                get_forward().scoped(ascend_allgather_row_sizes=[4096] * 4),
-            ):
-                self.assertIsNone(am._plan_dense_prefill(layer, x))
-            fake_npu.capturing = False
-
-            # 3. Unknown row_sizes, short stride (<=2048), sparse fill (<=50%),
-            #    unsupported quant_mode (MXFP8=3), and SBO overlap.
-            for row_sizes, qmode, sbo in (
-                (None, INT8_QUANT_MODE, False),
-                ([2048, 2048, 2048, 2048], INT8_QUANT_MODE, False),
-                ([4096, 4096, 0, 0], INT8_QUANT_MODE, False),
-                ([4096, 4096, 4096, 4096], 3, False),
-                ([4096, 4096, 4096, 4096], INT8_QUANT_MODE, True),
-            ):
+            # Each exclusion must bail out before any collective.
+            exclusions = (
+                ("decode", dict(extend=False)),
+                ("stream_capture", dict(capturing=True)),
+                ("prefill_graph", dict(prefill_graph=True)),
+                ("breakable_graph", dict(breakable=True)),
+                ("piecewise_graph", dict(piecewise=True)),
+                ("sbo", dict(sbo=True)),
+                ("tbo", dict(tbo=True)),
+                ("unknown_rows", dict(row_sizes=None)),
+                ("short_stride", dict(row_sizes=[2048, 2048, 2048, 2048])),
+                ("sparse_fill", dict(row_sizes=[4096, 4096, 0, 0])),
+                ("unsupported_quant", dict(qmode=3)),
+            )
+            for label, cfg in exclusions:
+                fake_npu.capturing = cfg.get("capturing", False)
                 with (
-                    self.subTest(row_sizes=row_sizes, qmode=qmode, sbo=sbo),
-                    patch.object(am, "get_is_extend_in_batch", return_value=True),
+                    self.subTest(exclusion=label),
                     patch.object(
-                        dispatcher, "resolve_allgather_quant_mode", return_value=qmode
+                        am,
+                        "get_is_extend_in_batch",
+                        return_value=cfg.get("extend", True),
                     ),
-                    get_forward().scoped(ascend_allgather_row_sizes=row_sizes),
-                    get_exec().overlap.override(enable_single_batch_overlap=sbo),
+                    patch.object(
+                        am,
+                        "is_in_prefill_graph_scope",
+                        return_value=cfg.get("prefill_graph", False),
+                    ),
+                    patch.object(
+                        am,
+                        "is_in_breakable_cuda_graph",
+                        return_value=cfg.get("breakable", False),
+                    ),
+                    patch.object(
+                        am,
+                        "is_in_tc_piecewise_cuda_graph",
+                        return_value=cfg.get("piecewise", False),
+                    ),
+                    patch.object(
+                        dispatcher,
+                        "resolve_allgather_quant_mode",
+                        return_value=cfg.get("qmode", INT8_QUANT_MODE),
+                    ),
+                    get_forward().scoped(
+                        ascend_allgather_row_sizes=cfg.get("row_sizes", dense)
+                    ),
+                    get_exec().overlap.override(
+                        enable_single_batch_overlap=cfg.get("sbo", False),
+                        enable_two_batch_overlap=cfg.get("tbo", False),
+                    ),
                 ):
                     self.assertIsNone(am._plan_dense_prefill(layer, x))
+            fake_npu.capturing = False
 
-        # 4. Dense eligible batches compute expected (k_chunks, q_len) bounds.
+        # Eligible dense layouts: include tightest stride/fill margin and ceiling q_len.
         with (
             patch.object(am.torch, "npu", fake_npu, create=True),
             patch.object(am.dist, "get_world_size", return_value=4),
@@ -302,10 +350,10 @@ class TestPlannerZeroCollectiveGates(CustomTestCase):
             patch.object(am, "is_in_tc_piecewise_cuda_graph", return_value=False),
         ):
             for row_sizes, expected_k, expected_q in (
-                ([4096, 4096, 4096, 1], 2, 2048),
+                ([2049, 2049, 1, 0], 2, 1025),
                 ([8192, 8192, 8192, 8192], 2, 4096),
                 ([12288, 12288, 12288, 12288], 3, 4096),
-                ([20000, 20000, 20000, 20000], 4, 5000),
+                ([20001, 20001, 20001, 20001], 4, 5001),
             ):
                 with (
                     self.subTest(row_sizes=row_sizes),
@@ -330,41 +378,90 @@ class TestMicrobatchPipelineParity(CustomTestCase):
         super().tearDown()
 
     def test_int8_permuted_and_bf16_uneven_chunks_match_full_batch_reference(self):
-        # 2 ranks with uneven lengths [5, 2], k_chunks=3, q_len=2:
-        # rank 0 has chunks [2, 2, 1+pad], rank 1 has chunks [2, 0+pad, 0+pad].
+        # 2 ranks with lengths [7, 2], k_chunks=3, q_len=3 (non-involution 3-cycle):
+        # rank 0 chunks: [3, 3, 1+2pad]; rank 1 chunks: [2+1pad, 0+3pad, 0+3pad].
         num_experts = 6
         top_k = 2
         hidden = 8
+        q_len = 3
+        k_chunks = 3
         gen = torch.Generator().manual_seed(42)
         expert_scales = torch.linspace(0.5, 2.0, num_experts)
 
         rank_inputs = [
             (
-                torch.randn(5, hidden, generator=gen, dtype=torch.bfloat16),
+                torch.randn(7, hidden, generator=gen, dtype=torch.bfloat16)
+                * torch.linspace(0.5, 2.5, 7, dtype=torch.bfloat16).unsqueeze(-1),
                 torch.tensor(
-                    [[0, 3], [1, 4], [2, 5], [5, 0], [3, 2]], dtype=torch.int32
+                    [[0, 3], [1, 4], [2, 5], [5, 0], [3, 2], [4, 1], [0, 5]],
+                    dtype=torch.int32,
                 ),
                 torch.tensor(
-                    [[0.6, 0.4], [0.7, 0.3], [0.2, 0.8], [0.5, 0.5], [0.9, 0.1]],
+                    [
+                        [0.6, 0.4],
+                        [0.7, 0.3],
+                        [0.2, 0.8],
+                        [0.5, 0.5],
+                        [0.9, 0.1],
+                        [0.4, 0.6],
+                        [0.8, 0.2],
+                    ],
                     dtype=torch.float32,
                 ),
             ),
             (
-                torch.randn(2, hidden, generator=gen, dtype=torch.bfloat16),
+                torch.randn(2, hidden, generator=gen, dtype=torch.bfloat16)
+                * torch.tensor([[0.7], [1.9]], dtype=torch.bfloat16),
                 torch.tensor([[4, 1], [2, 0]], dtype=torch.int32),
                 torch.tensor([[0.3, 0.7], [0.8, 0.2]], dtype=torch.float32),
             ),
         ]
+        rank_ref_int8 = [_ref_int8_quant(x) for x, _, _ in rank_inputs]
 
-        def _score_chunk(dispatch_out, rank_idx: int) -> torch.Tensor:
-            # Verify pad sentinels stay outside all expert ranges and have zero weight.
+        def _score_chunk(dispatch_out, rank_idx: int, chunk_idx: int) -> torch.Tensor:
             ids = dispatch_out.topk_ids
             weights = dispatch_out.topk_weights
             self.assertEqual(ids.dtype, torch.int32)
-            self.assertFalse(torch.isnan(weights).any())
-            padded_mask = ids == num_experts
-            if padded_mask.any():
-                self.assertEqual(float(weights[padded_mask].abs().sum()), 0.0)
+            start = chunk_idx * q_len
+
+            # Validate exact valid prefix, input-derived padding sentinels, and
+            # byte-exact INT8 / bit-exact FP32 scale restoration before BF16 rounding.
+            for r in (0, 1):
+                r_x, r_ids, r_w = rank_inputs[r]
+                valid = max(0, min(r_x.shape[0] - start, q_len))
+                base = r * q_len
+                if valid > 0:
+                    self.assertTrue(
+                        torch.equal(
+                            ids[base : base + valid], r_ids[start : start + valid]
+                        )
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            weights[base : base + valid], r_w[start : start + valid]
+                        )
+                    )
+                    if dispatch_out.quant_mode == INT8_QUANT_MODE:
+                        ref_q, ref_s = rank_ref_int8[r]
+                        self.assertTrue(
+                            torch.equal(
+                                dispatch_out.hidden_states[base : base + valid],
+                                ref_q[start : start + valid],
+                            )
+                        )
+                        self.assertTrue(
+                            torch.equal(
+                                dispatch_out.hidden_states_scale[
+                                    base : base + valid
+                                ].view(torch.int32),
+                                ref_s[start : start + valid].view(torch.int32),
+                            )
+                        )
+                if valid < q_len:
+                    pad_ids = ids[base + valid : base + q_len]
+                    pad_w = weights[base + valid : base + q_len]
+                    self.assertTrue((pad_ids == num_experts).all())
+                    self.assertEqual(float(pad_w.abs().sum()), 0.0)
 
             x_val = dispatch_out.hidden_states.float()
             if dispatch_out.quant_mode == INT8_QUANT_MODE:
@@ -396,13 +493,11 @@ class TestMicrobatchPipelineParity(CustomTestCase):
                     hidden_size=hidden,
                 )
                 plan = am._MicrobatchPlan(
-                    world_size=2, k_chunks=3, q_len=2, quant_mode=quant_mode
+                    world_size=2, k_chunks=k_chunks, q_len=q_len, quant_mode=quant_mode
                 )
-
-                # Precompute peer rank 1's microbatch payloads once so rank 0's
-                # AllGather and ReduceScatter see realistic two-rank data.
+                meta_cols = 2 * top_k + (1 if quant_mode == INT8_QUANT_MODE else 0)
                 zero_idx = (
-                    torch.zeros((2, 1), dtype=torch.int32)
+                    torch.zeros((q_len, 1), dtype=torch.int32)
                     if quant_mode == INT8_QUANT_MODE
                     else None
                 )
@@ -417,47 +512,60 @@ class TestMicrobatchPipelineParity(CustomTestCase):
                             hidden_states=rank_inputs[1][0],
                             topk_weights=rank_inputs[1][2],
                             topk_ids=rank_inputs[1][1],
-                            start=i * 2,
-                            q_len=2,
+                            start=i * q_len,
+                            q_len=q_len,
                             num_experts=num_experts,
                             quant_mode=quant_mode,
                             zero_idx=zero_idx,
                         )
-                        for i in range(3)
+                        for i in range(k_chunks)
                     ]
 
+                fake_npu = _FakeNpu()
                 ag_q_idx = [0]
                 ag_p_idx = [0]
                 rs_idx = [0]
+                core_idx = [0]
+                ag_event_indices: list[int] = []
                 r1_contribs: list[torch.Tensor] = []
 
                 def _fake_all_gather(dst, src, group=None):
-                    if dst.dtype == torch.float32 and dst.shape[1] == (
-                        2 * top_k + (1 if quant_mode == INT8_QUANT_MODE else 0)
-                    ):
+                    if dst.dtype == torch.float32 and dst.shape[1] == meta_cols:
                         i = ag_p_idx[0]
                         ag_p_idx[0] += 1
                         peer = r1_chunks[i][1]
+                        # Packed fp32 metadata must stay finite (catches pad_id=-1 NaN).
+                        self.assertTrue(torch.isfinite(src).all())
+                        self.assertTrue(torch.isfinite(peer).all())
+                        ag_event_indices.append(
+                            len(fake_npu.comm_streams[0].recorded_events)
+                        )
                     else:
                         i = ag_q_idx[0]
                         ag_q_idx[0] += 1
                         peer = r1_chunks[i][0]
-                    dst[:2].copy_(src)
-                    dst[2:].copy_(peer)
+                    dst[:q_len].copy_(src)
+                    dst[q_len:].copy_(peer)
 
                 def _fake_reduce_scatter(out, full, group=None):
                     i = rs_idx[0]
                     rs_idx[0] += 1
-                    # Sum rank 0's and rank 1's local-expert outputs for rank 0's slice.
-                    out.copy_(full[:2] + r1_contribs[i][:2])
+                    out.copy_(full[:q_len] + r1_contribs[i][:q_len])
 
                 def _core_fn(dispatch_out):
-                    # Capture rank 1's local-expert contribution on the same gathered chunk.
-                    r1_contribs.append(_score_chunk(dispatch_out, rank_idx=1))
-                    return _score_chunk(dispatch_out, rank_idx=0)
+                    i = core_idx[0]
+                    core_idx[0] += 1
+                    # Compute step i must have waited on ev_ag[i] from comm_s.
+                    ev_ag_i = fake_npu.comm_streams[0].recorded_events[
+                        ag_event_indices[i]
+                    ]
+                    self.assertIs(fake_npu.main_stream.waited_events[-1], ev_ag_i)
+                    r1_contribs.append(
+                        _score_chunk(dispatch_out, rank_idx=1, chunk_idx=i)
+                    )
+                    return _score_chunk(dispatch_out, rank_idx=0, chunk_idx=i)
 
                 layer = _StubExpertsLayer(dispatcher, core_fn=_core_fn)
-                fake_npu = _FakeNpu()
                 shared_calls = [0]
 
                 def _shared_fn():
@@ -489,15 +597,10 @@ class TestMicrobatchPipelineParity(CustomTestCase):
                         shared_fn=_shared_fn,
                     )
 
-                    # Full-batch reference on rank 0's 5 tokens (applying the same
-                    # quantize->dequantize model when INT8 is active).
                     x0, ids0, w0 = rank_inputs[0]
                     if quant_mode == INT8_QUANT_MODE:
-                        max_abs = x0.float().abs().amax(dim=-1).clamp(min=1e-6)
-                        s0 = max_abs / 127.0
-                        x0_ref = torch.round(x0.float() / s0.unsqueeze(-1)).clamp(
-                            -127, 127
-                        ).to(torch.int8).float() * s0.unsqueeze(-1)
+                        q0, s0 = rank_ref_int8[0]
+                        x0_ref = q0.float() * s0.unsqueeze(-1)
                     else:
                         x0_ref = x0.float()
                     ref = torch.zeros_like(x0_ref)
@@ -506,17 +609,24 @@ class TestMicrobatchPipelineParity(CustomTestCase):
                         ref += x0_ref * w0[:, k : k + 1] * mult
                     ref = ref.to(torch.bfloat16)
 
-                    self.assertEqual(tuple(got.shape), (5, hidden))
+                    self.assertEqual(tuple(got.shape), (7, hidden))
                     self.assertEqual(got.dtype, torch.bfloat16)
                     self.assertEqual(shared_calls[0], 1)
                     torch.testing.assert_close(got, ref, rtol=1e-2, atol=1e-2)
 
-                    # Verify prev_rs was recorded and is synchronized on the next layer.
+                    # Current layer must order main_s after the final ReduceScatter
+                    # event on comm_s even with no subsequent layer.
+                    comm_s = fake_npu.comm_streams[0]
                     prev_ev = am._get_prev_rs_events().get(0)
                     self.assertIsNotNone(prev_ev)
+                    self.assertIs(prev_ev.stream, comm_s)
+                    self.assertIs(prev_ev, comm_s.recorded_events[-1])
+                    self.assertIs(fake_npu.main_stream.waited_events[-1], prev_ev)
                     self.assertEqual(prev_ev.synced, 0)
 
-                    ag_q_idx[0] = ag_p_idx[0] = rs_idx[0] = 0
+                    # Next eligible layer synchronizes prev_ev before launching chunks.
+                    ag_q_idx[0] = ag_p_idx[0] = rs_idx[0] = core_idx[0] = 0
+                    ag_event_indices.clear()
                     r1_contribs.clear()
                     am._execute_microbatch_pipeline(
                         layer=layer,
@@ -529,20 +639,21 @@ class TestMicrobatchPipelineParity(CustomTestCase):
                     )
                     self.assertEqual(prev_ev.synced, 1)
 
-    def test_exception_unwind_clears_prev_rs_and_preserves_primary_error_with_note(
+    def test_base_exception_unwind_clears_prev_rs_joins_comm_stream_and_adds_note(
         self,
     ):
         dispatcher = _build_dispatcher(tp_size=2, ep_size=2, is_a2=True)
         plan = am._MicrobatchPlan(world_size=2, k_chunks=2, q_len=2, quant_mode=-1)
-
-        def _failing_core(_dispatch_out):
-            raise RuntimeError("moe core boom")
-
-        layer = _StubExpertsLayer(dispatcher, core_fn=_failing_core)
         fake_npu = _FakeNpu(fail_wait_stream=True)
         stale_ev = _FakeEvent(fake_npu.main_stream)
         am._get_prev_rs_events()[0] = stale_ev
 
+        def _cancelling_core(_dispatch_out):
+            # Seed inside try so clearing proves the except handler itself evicted prev_rs.
+            am._get_prev_rs_events()[0] = _FakeEvent(fake_npu.comm_streams[0])
+            raise _CancelSignal("moe core cancelled")
+
+        layer = _StubExpertsLayer(dispatcher, core_fn=_cancelling_core)
         x = torch.zeros(4, 8, dtype=torch.bfloat16)
         ids = torch.zeros(4, 2, dtype=torch.int32)
         w = torch.ones(4, 2, dtype=torch.float32)
@@ -551,7 +662,7 @@ class TestMicrobatchPipelineParity(CustomTestCase):
             patch.object(am.torch, "npu", fake_npu, create=True),
             patch.object(am.dist, "all_gather_into_tensor"),
         ):
-            with self.assertRaisesRegex(RuntimeError, "moe core boom") as ctx:
+            with self.assertRaisesRegex(_CancelSignal, "moe core cancelled") as ctx:
                 am._execute_microbatch_pipeline(
                     layer=layer,
                     dispatcher=dispatcher,
@@ -562,10 +673,11 @@ class TestMicrobatchPipelineParity(CustomTestCase):
                     shared_fn=None,
                 )
 
-        # prev_rs must be evicted, comm_s must be joined, and primary error keeps secondary note.
         self.assertNotIn(0, am._get_prev_rs_events())
         self.assertEqual(stale_ev.synced, 1)
-        self.assertEqual(len(fake_npu.main_stream.joined_streams), 1)
+        self.assertEqual(
+            fake_npu.main_stream.joined_streams, [fake_npu.comm_streams[0]]
+        )
         notes = ctx.exception.__notes__
         self.assertTrue(
             any("join boom" in note for note in notes),
@@ -610,6 +722,14 @@ class TestSdmaCacheAndContextLifecycle(CustomTestCase):
             dispatcher = _build_dispatcher(tp_size=2, ep_size=2, is_a2=True)
             dispatcher.tp_coordinator = coordinator
             dispatcher.tp_group = coordinator.device_group
+
+            # Verify MIN reduction on coordinator.cpu_group catches peer=0 veto.
+            with patch.object(
+                am.dist, "all_reduce", side_effect=_all_reduce_with_peer(0)
+            ):
+                self.assertFalse(
+                    am._all_ranks_agree(True, dispatcher, torch.device("cpu"))
+                )
 
             with patch.dict(os.environ, {"HCCL_OP_EXPANSION_MODE": "AIV"}):
                 self.assertFalse(
@@ -664,6 +784,10 @@ class _StubGate(torch.nn.Module):
 
 
 class _StubDeepSeekMoE:
+    """Minimal harness delegating fallback to real DeepseekV2MoE.forward_deepep."""
+
+    forward_deepep = DeepseekV2MoE.forward_deepep
+
     def __init__(
         self,
         *,
@@ -675,6 +799,7 @@ class _StubDeepSeekMoE:
         self.experts = experts
         self.topk = topk
         self.gate = gate
+        self.alt_stream = None
         self.is_nextn = False
         self.is_hash = False
         self.num_fused_shared_experts = 0
@@ -683,40 +808,29 @@ class _StubDeepSeekMoE:
         self.shared_experts = object()
         self.routed_scaling_factor = routed_scaling_factor
         self.routed_scaling_factor_fused_in_topk = False
-        self.deepep_calls = 0
         self.shared_calls = 0
 
     def _forward_shared_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
         self.shared_calls += 1
         return torch.full_like(hidden_states, 3.0)
 
-    def forward_deepep(self, hidden_states, forward_batch, input_ids_global=None):
-        self.deepep_calls += 1
-        logits = self.gate(hidden_states, forward_batch=forward_batch)
-        topk_out = self.topk(hidden_states, logits)
-        return self.experts(hidden_states=hidden_states, topk_output=topk_out)
-
 
 class TestDeepSeekShortcutInvariants(CustomTestCase):
     def setUp(self):
         super().setUp()
         reset_context()
+        previous_backend = get_fused_op_backend()
+        set_fused_op_backend(KernelBackend.TORCH)
+        self.addCleanup(set_fused_op_backend, previous_backend)
         ov = get_context().override_server_args()
         ov.install()
         self.addCleanup(reset_context)
         self.addCleanup(ov.restore)
 
     def _make_topk(self, cls=TopK) -> TopK:
-        topk = cls(
-            top_k=2,
-            layer_id=0,
-            output_format=TopKOutputFormat.STANDARD,
-        )
-        topk.topk_config.torch_native = True
-        topk._forward_method = topk.forward_cpu
-        return topk
+        return cls(top_k=2, layer_id=0, output_format=TopKOutputFormat.STANDARD)
 
-    def test_router_hook_veto_routes_once_and_nested_expert_hook_isolates_shared(self):
+    def test_peer_and_hook_vetoes_nested_hooks_and_reachable_idle_rank(self):
         dispatcher = _build_dispatcher(tp_size=2, ep_size=2, is_a2=True, num_experts=6)
         plan = am._MicrobatchPlan(world_size=2, k_chunks=2, q_len=2, quant_mode=-1)
         experts = _StubExpertsLayer(dispatcher, core_fn=lambda d: d.hidden_states)
@@ -724,6 +838,10 @@ class TestDeepSeekShortcutInvariants(CustomTestCase):
         topk = self._make_topk(TopK)
         moe = _StubDeepSeekMoE(experts=experts, topk=topk, gate=gate)
         x = torch.full((4, 8), 1.5, dtype=torch.bfloat16)
+        expected_routes = torch.tensor([[5, 4]], dtype=torch.int32).expand(4, 2)
+
+        def _forbid_pipeline(*args, **kwargs):
+            raise AssertionError("microbatch pipeline must not run after veto")
 
         # 1. Custom TopK subclass must return None before any planner/collective call.
         sub_moe = _StubDeepSeekMoE(
@@ -739,38 +857,80 @@ class TestDeepSeekShortcutInvariants(CustomTestCase):
         ):
             self.assertIsNone(am.try_allgather_microbatch_forward(sub_moe, x, None))
 
-        # 2. A hook on moe.topk vetoes via single pre-routing vote, routes once in
-        #    forward_deepep, and suppresses a redundant planner pass inside FusedMoE.
-        planner_calls = [0]
+        # 2. Local router hook veto AND peer-only veto (real _all_ranks_agree with
+        #    dist.all_reduce MIN) both fall back via real DeepseekV2MoE.forward_deepep:
+        #    1.5 * 2.0 + 3.0 == 6.0, single routing pass, no redundant planner call.
+        for label, use_hook, peer_val in (
+            ("local_topk_hook", True, 1),
+            ("peer_only_veto", False, 0),
+        ):
+            with self.subTest(veto=label):
+                gate.calls = 0
+                moe.shared_calls = 0
+                experts.seen_topk_ids.clear()
+                planner_calls = [0]
 
-        def _counting_plan(layer, hs):
-            planner_calls[0] += 1
-            return dispatcher, plan, [4, 4]
+                def _counting_plan(layer, hs):
+                    planner_calls[0] += 1
+                    return dispatcher, plan, [4, 4]
 
-        hook_handle = topk.register_forward_pre_hook(lambda _m, inp: inp)
-        try:
-            with (
-                patch.object(am, "get_is_extend_in_batch", return_value=True),
-                patch.object(am, "_plan_dense_prefill", side_effect=_counting_plan),
-                patch.object(am.dist, "get_rank", return_value=0),
-                patch.object(
-                    am, "_all_ranks_agree", side_effect=lambda ok, _d, _dev: ok
-                ),
-            ):
-                veto_out = am.try_allgather_microbatch_forward(moe, x, None)
-        finally:
-            hook_handle.remove()
+                hook_handle = (
+                    topk.register_forward_pre_hook(lambda _m, inp: inp)
+                    if use_hook
+                    else None
+                )
+                try:
+                    with (
+                        patch.object(am, "get_is_extend_in_batch", return_value=True),
+                        patch.object(
+                            am, "_plan_dense_prefill", side_effect=_counting_plan
+                        ),
+                        patch.object(am.dist, "get_rank", return_value=0),
+                        patch.object(
+                            am.dist,
+                            "all_reduce",
+                            side_effect=_all_reduce_with_peer(peer_val),
+                        ),
+                        patch.object(
+                            am,
+                            "_execute_microbatch_pipeline",
+                            side_effect=_forbid_pipeline,
+                        ),
+                    ):
+                        veto_out = am.try_allgather_microbatch_forward(moe, x, None)
+                finally:
+                    if hook_handle is not None:
+                        hook_handle.remove()
 
-        self.assertIsNotNone(veto_out)
-        self.assertTrue(torch.equal(veto_out, x))
-        self.assertEqual(moe.deepep_calls, 1)
-        self.assertEqual(gate.calls, 1)
-        self.assertEqual(planner_calls[0], 1)
+                torch.testing.assert_close(veto_out, torch.full_like(x, 6.0))
+                self.assertEqual(gate.calls, 1)
+                self.assertEqual(moe.shared_calls, 1)
+                self.assertEqual(planner_calls[0], 1)
+                self.assertEqual(len(experts.seen_topk_ids), 1)
+                self.assertTrue(
+                    torch.equal(
+                        experts.seen_topk_ids[0].to(torch.int32), expected_routes
+                    )
+                )
 
-        # 3. Active rank executes moe.experts(...) with nn.Module hook intact; a nested
-        #    try_run_allgather_microbatch inside the hook cannot steal outer shared_fn.
+        # 3. Generic FusedMoE entrypoint must also honor peer-only veto via real vote.
+        topk_out = topk(x, gate(x))
+        with (
+            patch.object(
+                am, "_plan_dense_prefill", return_value=(dispatcher, plan, [4, 4])
+            ),
+            patch.object(am.dist, "get_rank", return_value=0),
+            patch.object(am.dist, "all_reduce", side_effect=_all_reduce_with_peer(0)),
+            patch.object(
+                am, "_execute_microbatch_pipeline", side_effect=_forbid_pipeline
+            ),
+        ):
+            self.assertIsNone(am.try_run_allgather_microbatch(experts, x, topk_out))
+
+        # 4. Active rank executes moe.experts(...) with nn.Module hook intact; nested
+        #    re-entry inside the hook sees consumed=True and cannot steal shared_fn.
         gate.calls = 0
-        moe.deepep_calls = 0
+        moe.shared_calls = 0
         nested_seen = []
 
         def _pipeline_stub(*, hidden_states, shared_fn, **kwargs):
@@ -779,7 +939,6 @@ class TestDeepSeekShortcutInvariants(CustomTestCase):
             return torch.full_like(hidden_states, 2.0)
 
         def _experts_hook(_mod, inp, out):
-            # Nested re-entry must see consumed=True and fall through cleanly.
             nested_seen.append(
                 am.try_run_allgather_microbatch(
                     experts, x, topk.empty_topk_output(x.device)
@@ -795,14 +954,11 @@ class TestDeepSeekShortcutInvariants(CustomTestCase):
                 patch.object(
                     am,
                     "_plan_dense_prefill",
-                    side_effect=[
-                        (dispatcher, plan, [4, 4]),
-                        None,  # nested re-entry falls back cleanly
-                    ],
+                    side_effect=[(dispatcher, plan, [4, 4]), None],
                 ),
                 patch.object(am.dist, "get_rank", return_value=0),
                 patch.object(
-                    am, "_all_ranks_agree", side_effect=lambda ok, _d, _dev: ok
+                    am.dist, "all_reduce", side_effect=_all_reduce_with_peer(1)
                 ),
                 patch.object(
                     am, "_execute_microbatch_pipeline", side_effect=_pipeline_stub
@@ -817,29 +973,76 @@ class TestDeepSeekShortcutInvariants(CustomTestCase):
         self.assertEqual(nested_seen, [None])
         torch.testing.assert_close(out, torch.full_like(x, 7.0))
 
-        # 4. Idle rank (0 rows) skips gate/shared_experts and returns empty tensor.
-        gate.calls = 0
-        moe.shared_calls = 0
+        # 5. Reachable idle rank ([0, 4096, 4096, 4096], 75% fill) runs real planner,
+        #    real vote, and real pipeline: skips gate/shared but contributes padded
+        #    all-gather payloads and participates in every reduce-scatter.
+        idle_disp = _build_dispatcher(
+            tp_size=4, ep_size=4, is_a2=True, num_experts=8, top_k=2, hidden_size=8
+        )
+        idle_experts = _StubExpertsLayer(
+            idle_disp,
+            core_fn=lambda d: torch.zeros(
+                (d.hidden_states.shape[0], 8), dtype=d.forward_state.input_dtype
+            ),
+        )
+        idle_gate = _StubGate(num_experts=8)
+        idle_moe = _StubDeepSeekMoE(
+            experts=idle_experts, topk=self._make_topk(TopK), gate=idle_gate
+        )
         empty_x = torch.empty((0, 8), dtype=torch.bfloat16)
+        fake_npu = _FakeNpu()
+        ag_q_srcs: list[torch.Tensor] = []
+        ag_pack_srcs: list[torch.Tensor] = []
+        rs_calls = [0]
+
+        def _idle_ag(dst, src, group=None):
+            dst.zero_()
+            if src.dtype == torch.int8:
+                ag_q_srcs.append(src.clone())
+            else:
+                ag_pack_srcs.append(src.clone())
+
+        def _idle_rs(out, full, group=None):
+            rs_calls[0] += 1
+            out.zero_()
+
         with (
             get_parallel().override(tp_group=SimpleNamespace(device_group="tp")),
+            get_forward().scoped(ascend_allgather_row_sizes=[0, 4096, 4096, 4096]),
+            patch.object(am.torch, "npu", fake_npu, create=True),
             patch.object(am, "get_is_extend_in_batch", return_value=True),
-            patch.object(
-                am,
-                "_plan_dense_prefill",
-                return_value=(dispatcher, plan, [0, 4]),
-            ),
+            patch.object(am.dist, "get_world_size", return_value=4),
             patch.object(am.dist, "get_rank", return_value=0),
-            patch.object(am, "_all_ranks_agree", side_effect=lambda ok, _d, _dev: ok),
+            patch.object(am.dist, "all_reduce", side_effect=_all_reduce_with_peer(1)),
+            patch.object(am.dist, "all_gather_into_tensor", side_effect=_idle_ag),
+            patch.object(am, "reduce_scatter_single", side_effect=_idle_rs),
             patch.object(
-                am, "_execute_microbatch_pipeline", side_effect=_pipeline_stub
+                idle_disp, "resolve_allgather_quant_mode", return_value=INT8_QUANT_MODE
             ),
+            patch.object(am, "_is_group_sdma_eligible", return_value=True),
+            patch.object(am, "is_in_prefill_graph_scope", return_value=False),
+            patch.object(am, "is_in_breakable_cuda_graph", return_value=False),
+            patch.object(am, "is_in_tc_piecewise_cuda_graph", return_value=False),
         ):
-            idle_out = am.try_allgather_microbatch_forward(moe, empty_x, None)
+            idle_out = am.try_allgather_microbatch_forward(idle_moe, empty_x, None)
 
         self.assertEqual(tuple(idle_out.shape), (0, 8))
-        self.assertEqual(gate.calls, 0)
-        self.assertEqual(moe.shared_calls, 0)
+        self.assertEqual(idle_out.dtype, torch.bfloat16)
+        self.assertEqual(idle_gate.calls, 0)
+        self.assertEqual(idle_moe.shared_calls, 0)
+        self.assertEqual(len(ag_q_srcs), 2)
+        self.assertEqual(len(ag_pack_srcs), 2)
+        self.assertEqual(rs_calls[0], 2)
+        for q_src, pack_src in zip(ag_q_srcs, ag_pack_srcs):
+            self.assertEqual(tuple(q_src.shape), (2048, 8))
+            self.assertEqual(int(q_src.abs().sum()), 0)
+            self.assertTrue(torch.isfinite(pack_src).all())
+            w_p, ids_p, s_p = am._unpack_meta(
+                pack_src, top_k=2, quant_mode=INT8_QUANT_MODE
+            )
+            self.assertTrue((ids_p == 8).all())
+            self.assertEqual(float(w_p.abs().sum()), 0.0)
+            self.assertEqual(float(s_p.abs().sum()), 0.0)
 
 
 if __name__ == "__main__":
