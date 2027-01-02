@@ -188,7 +188,7 @@ class MuseSpark1xNormPreservingResidualConnection(nn.Module):
             )
             self._alpha = refill_cached(
                 self._alpha,
-                alpha if isinstance(alpha, torch.Tensor) else torch.tensor(alpha),
+                alpha if isinstance(alpha, torch.Tensor) else beta.new_tensor(alpha),
             )
             self._beta = refill_cached(self._beta, beta)
 

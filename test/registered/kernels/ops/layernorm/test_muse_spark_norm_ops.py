@@ -97,7 +97,15 @@ def test_rms_norm_gate_matches_native(
     torch.testing.assert_close(out_ready, ref, rtol=2e-2, atol=2e-2)
 
 
-def _boundary(post_input_scale, hidden):
+def _boundary(
+    post_input_scale,
+    hidden,
+    *,
+    channel_wise=True,
+    use_stream_gate=True,
+    precompute=False,
+    pre_has_weight=True,
+):
     post_cls = (
         MuseSpark1xRMSNormWithInputScale if post_input_scale else MuseSpark1xRMSNorm
     )
@@ -107,9 +115,17 @@ def _boundary(post_input_scale, hidden):
         )
     )
     pre_norm = _bf16_module(
-        MuseSpark1xRMSNorm(hidden, eps=1e-6, has_weight=True, zero_centered_gamma=True)
+        MuseSpark1xRMSNorm(
+            hidden, eps=1e-6, has_weight=pre_has_weight, zero_centered_gamma=True
+        )
     )
-    residual = _bf16_module(MuseSpark1xNormPreservingResidualConnection(hidden))
+    residual = _bf16_module(
+        MuseSpark1xNormPreservingResidualConnection(
+            hidden, channel_wise=channel_wise, use_stream_gate=use_stream_gate
+        )
+    )
+    if precompute:
+        residual.precompute_coefficients()
     return FusedPostNormResidualPreNorm(
         post_norm,
         residual,
@@ -146,6 +162,46 @@ def test_norm_residual_matches_native(
             assert out[2] is None and ref[2] is None
         else:
             torch.testing.assert_close(out[2], ref[2], rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+@pytest.mark.parametrize(
+    "channel_wise, use_stream_gate, precompute, pre_has_weight",
+    [
+        (True, False, False, True),
+        (True, False, False, False),
+        (True, False, True, True),
+        (False, False, True, True),
+        (False, True, False, True),
+    ],
+)
+def test_norm_residual_gate_modes_match_native(
+    backend, channel_wise, use_stream_gate, precompute, pre_has_weight
+):
+    """Fused norm-residual backends must match native for scalar-alpha and
+    scalar-gate modes, including weightless norms and precomputed coefficients."""
+    torch.manual_seed(0)
+    hidden = 4096
+    op = _boundary(
+        False,
+        hidden,
+        channel_wise=channel_wise,
+        use_stream_gate=use_stream_gate,
+        precompute=precompute,
+        pre_has_weight=pre_has_weight,
+    )
+    if precompute:
+        assert op._residual_add._alpha.device == op._residual_add.gate.device
+        assert op._residual_add._alpha.dtype == torch.float32
+        assert op._residual_add._beta.device == op._residual_add.gate.device
+        assert op._residual_add._beta.dtype == torch.float32
+    for num_tokens in (7, 300):
+        stream = torch.randn(num_tokens, hidden, device="cuda", dtype=torch.float32)
+        branch = torch.randn(num_tokens, hidden, device="cuda", dtype=torch.bfloat16)
+        ref = op.forward_native(stream, branch)
+        out = op(stream, branch, backend=backend)
+        torch.testing.assert_close(out[0], ref[0], rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(out[1], ref[1], rtol=1e-2, atol=1e-2)
 
 
 if __name__ == "__main__":
