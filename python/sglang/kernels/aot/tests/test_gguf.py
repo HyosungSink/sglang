@@ -135,6 +135,28 @@ def test_dequantize_iq4_nl_non_superblock_aligned(
     torch.testing.assert_close(output, ref_output, atol=1e-2, rtol=4e-2)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    "quant_type",
+    [
+        GGMLQuantizationType.F32,
+        GGMLQuantizationType.F16,
+        GGMLQuantizationType.BF16,
+        GGMLQuantizationType.Q8_1,
+        GGMLQuantizationType.TQ1_0,
+        -1,
+        999,
+    ],
+)
+@torch.inference_mode()
+def test_dequantize_unsupported_type(dtype: torch.dtype, quant_type: int):
+    """ggml_dequantize must raise RuntimeError rather than segfaulting on
+    unquantized or unsupported GGUF types where ggml_get_to_cuda returns null."""
+    qweight = torch.zeros((8, 64), dtype=torch.uint8, device="cuda")
+    with pytest.raises(RuntimeError, match="Unsupported GGUF quantization type"):
+        ggml_dequantize(qweight, int(quant_type), 8, 32, dtype)
+
+
 @pytest.mark.parametrize("hidden_size", HIDDEN_SIZES)
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("quant_type", QUANT_TYPES)

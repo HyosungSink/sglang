@@ -28,11 +28,13 @@ torch::Tensor ggml_dequantize(
   const at::cuda::OptionalCUDAGuard device_guard(device_of(W));
   auto dtype_ = dtype.value_or(torch::kFloat16);
   auto options = torch::TensorOptions().dtype(dtype_).device(W.device());
-  at::Tensor DW = torch::empty({m, n}, options);
+  at::Tensor DW;
   cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
-  DISPATCH_FLOAT_TYPES(DW.scalar_type(), "ggml_dequantize", [&] {
+  DISPATCH_FLOAT_TYPES(dtype_, "ggml_dequantize", [&] {
     auto to_cuda = ggml_get_to_cuda<scalar_t>(type);
+    TORCH_CHECK(to_cuda != nullptr, "Unsupported GGUF quantization type for ggml_dequantize: ", type);
+    DW = torch::empty({m, n}, options);
     to_cuda((void*)W.data_ptr(), (scalar_t*)DW.data_ptr(), m * n, stream);
   });
 
