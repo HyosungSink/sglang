@@ -206,14 +206,18 @@ def is_layer_skipped_gguf(prefix: str, modules_to_not_convert: list[str]):
     return any(module_name in prefix for module_name in modules_to_not_convert)
 
 
-UNQUANTIZED_TYPES = {WeightType.F32, WeightType.F16, WeightType.BF16}
+_UNQUANTIZED_DTYPE_MAP = {
+    WeightType.F32: torch.float32,
+    WeightType.F16: torch.float16,
+    WeightType.BF16: torch.bfloat16,
+}
+UNQUANTIZED_TYPES = set(_UNQUANTIZED_DTYPE_MAP)
 STANDARD_QUANT_TYPES = {
     WeightType.Q4_0,
     WeightType.Q4_1,
     WeightType.Q5_0,
     WeightType.Q5_1,
     WeightType.Q8_0,
-    WeightType.Q8_1,
 }
 KQUANT_TYPES = {
     WeightType.Q2_K,
@@ -244,17 +248,50 @@ MMQ_QUANT_TYPES = STANDARD_QUANT_TYPES | KQUANT_TYPES
 def ggml_moe_get_block_size(qweight_type: int) -> int:
     # MOE_X in the CUDA/MUSA GGUF MMQ kernels is 4. The released wheel's
     # Tensor-free metadata operator has no catch-all dispatch registration.
-    return (
-        (8 if _is_hip else 4)
-        if qweight_type in MMQ_QUANT_TYPES and qweight_type != WeightType.Q8_1
-        else 0
-    )
+    return (8 if _is_hip else 4) if qweight_type in MMQ_QUANT_TYPES else 0
 
 
 def dequantize_gguf_weight(
-    qweight: torch.Tensor, qweight_type: int, dtype: torch.dtype
+    qweight: torch.Tensor, qweight_type: int, dtype: torch.dtype | None
 ) -> torch.Tensor:
-    """Dequantize a packed GGUF matrix using its inferred logical shape."""
+    """Dequantize a GGUF matrix using its inferred logical shape."""
+    if qweight_type in _UNQUANTIZED_DTYPE_MAP:
+        src_dtype = _UNQUANTIZED_DTYPE_MAP[qweight_type]
+        target_dtype = torch.float16 if dtype is None else dtype
+        if qweight.dtype == torch.uint8:
+            if qweight.ndim != 2:
+                raise ValueError(
+                    f"Expected 2D packed uint8 tensor for unquantized GGUF type "
+                    f"{WeightType(qweight_type).name}, got shape {tuple(qweight.shape)}."
+                )
+            if qweight.shape[1] % src_dtype.itemsize != 0:
+                raise ValueError(
+                    f"Invalid packed shape {tuple(qweight.shape)} for unquantized "
+                    f"GGUF type {WeightType(qweight_type).name}: row bytes must be "
+                    f"divisible by {src_dtype.itemsize}."
+                )
+            if (
+                not qweight.is_contiguous()
+                or qweight.storage_offset() % src_dtype.itemsize != 0
+            ):
+                qweight = qweight.clone(memory_format=torch.contiguous_format)
+            qweight = (
+                qweight.reshape(-1)
+                .view(src_dtype)
+                .view(qweight.shape[0], qweight.shape[1] // src_dtype.itemsize)
+            )
+        elif qweight.dtype not in _UNQUANTIZED_DTYPE_MAP.values():
+            # Already-materialized F32/F16/BF16 tensors are accepted even when
+            # converted to params_dtype during loading while retaining qweight_type.
+            raise ValueError(
+                f"Expected floating-point (F32/F16/BF16) or torch.uint8 tensor for "
+                f"unquantized GGUF type {WeightType(qweight_type).name}, got {qweight.dtype}."
+            )
+        return qweight.to(dtype=target_dtype)
+    if qweight_type not in DEQUANT_TYPES:
+        raise NotImplementedError(
+            f"Unsupported GGUF quantization type: {WeightType(qweight_type)}"
+        )
     block_size, type_size = gguf.GGML_QUANT_SIZES[qweight_type]
     shape = (qweight.shape[0], qweight.shape[1] // type_size * block_size)
     return ggml_dequantize(qweight, qweight_type, *shape, dtype)
@@ -359,7 +396,7 @@ def _select_gguf_mmq(weight: torch.Tensor, quant_type: int):
     # The MMQ loader reads WARP_SIZE_GGUF / QI weight blocks per K tile.
     if quant_type in (WeightType.Q2_K, WeightType.Q3_K):
         tile_width = 512
-    elif quant_type in (WeightType.Q8_0, WeightType.Q8_1):
+    elif quant_type == WeightType.Q8_0:
         tile_width = 128
     else:
         tile_width = 256

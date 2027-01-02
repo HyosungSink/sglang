@@ -924,6 +924,101 @@ class TestGgufInactiveRoutes(CustomTestCase):
             [weighted_outputs[1], weighted_outputs[1], weighted_outputs[4]],
         )
 
+    @torch.inference_mode()
+    def test_dequantize_gguf_weight_unquantized_and_unsupported(self):
+        """dequantize_gguf_weight handles unquantized F32/F16/BF16 weights and
+        rejects unsupported or invalid GGUF types without crashing."""
+        values = torch.linspace(
+            -2.0, 2.0, 8 * 32, device="cuda", dtype=torch.float32
+        ).view(8, 32)
+        for qtype, src_dtype in (
+            (GGMLQuantizationType.F32, torch.float32),
+            (GGMLQuantizationType.F16, torch.float16),
+            (GGMLQuantizationType.BF16, torch.bfloat16),
+        ):
+            src = values.to(src_dtype)
+            packed = src.view(torch.uint8)
+            unaligned_buf = torch.zeros(
+                packed.numel() + 1, dtype=torch.uint8, device="cuda"
+            )
+            unaligned_buf[1:].copy_(packed.reshape(-1))
+            unaligned = unaligned_buf[1:].view_as(packed)
+            odd_stride_buf = torch.zeros(
+                (2, packed.shape[1] + 1), dtype=torch.uint8, device="cuda"
+            )
+            odd_stride_buf[0, : packed.shape[1]] = packed[0]
+            one_row_odd = odd_stride_buf[:1, : packed.shape[1]]
+            for out_dtype in (torch.float16, torch.bfloat16, torch.float32, None):
+                expected = src.to(torch.float16 if out_dtype is None else out_dtype)
+                for mode, tensor in (
+                    ("typed", src),
+                    ("uint8", packed),
+                    ("unaligned", unaligned),
+                ):
+                    with self.subTest(qtype=qtype, out_dtype=out_dtype, mode=mode):
+                        torch.testing.assert_close(
+                            gguf_runtime.dequantize_gguf_weight(
+                                tensor, qtype, out_dtype
+                            ),
+                            expected,
+                            atol=0,
+                            rtol=0,
+                        )
+            with self.subTest(qtype=qtype, mode="one_row_odd_stride"):
+                torch.testing.assert_close(
+                    gguf_runtime.dequantize_gguf_weight(
+                        one_row_odd, qtype, torch.float16
+                    ),
+                    src[:1].to(torch.float16),
+                    atol=0,
+                    rtol=0,
+                )
+            with self.subTest(qtype=qtype, mode="empty_cols"):
+                empty_out = gguf_runtime.dequantize_gguf_weight(
+                    torch.empty((8, 0), dtype=torch.uint8, device="cuda"),
+                    qtype,
+                    torch.float16,
+                )
+                self.assertEqual(tuple(empty_out.shape), (8, 0))
+                self.assertEqual(empty_out.dtype, torch.float16)
+
+        q8_raw = quantize(values.cpu().numpy(), GGMLQuantizationType.Q8_0)
+        q8_weight = torch.from_numpy(q8_raw).to(device="cuda")
+        q8_ref = torch.from_numpy(
+            dequantize(q8_raw, GGMLQuantizationType.Q8_0).copy()
+        ).to(device="cuda", dtype=torch.float16)
+        torch.testing.assert_close(
+            gguf_runtime.dequantize_gguf_weight(
+                q8_weight, GGMLQuantizationType.Q8_0, torch.float16
+            ),
+            q8_ref,
+            atol=1e-2,
+            rtol=4e-2,
+        )
+
+        dummy = torch.zeros((8, 64), dtype=torch.uint8, device="cuda")
+        for qtype in (GGMLQuantizationType.Q8_1, GGMLQuantizationType.TQ1_0):
+            with (
+                self.subTest(unsupported=qtype),
+                self.assertRaises(NotImplementedError),
+            ):
+                gguf_runtime.dequantize_gguf_weight(dummy, qtype, torch.float16)
+        for bad_type in (-1, 999):
+            with self.subTest(invalid=bad_type), self.assertRaises(ValueError):
+                gguf_runtime.dequantize_gguf_weight(dummy, bad_type, torch.float16)
+        for bad_tensor in (
+            torch.zeros((64,), dtype=torch.uint8, device="cuda"),
+            torch.zeros((8, 63), dtype=torch.uint8, device="cuda"),
+            torch.zeros((8, 32), dtype=torch.int32, device="cuda"),
+        ):
+            with (
+                self.subTest(bad_tensor=bad_tensor.shape),
+                self.assertRaises(ValueError),
+            ):
+                gguf_runtime.dequantize_gguf_weight(
+                    bad_tensor, GGMLQuantizationType.F32, torch.float16
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
