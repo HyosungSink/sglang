@@ -305,7 +305,7 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
                 device = mod.weight.device
                 break
         if device is None and self._use_residual_gate:
-            device = self._residual_add._alpha.device
+            device = self._residual_add.gate.device
 
         post_weight = (
             self._post_norm._get_effective_weight().to(branch_dtype).contiguous()
@@ -329,10 +329,13 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
                 with torch.no_grad():
                     w = ra.gate.view(1, -1).float() / ra.temperature
                     alpha, beta = ra._coefficients(w)
-                    if not isinstance(alpha, torch.Tensor):
-                        alpha = torch.tensor(alpha, device=device)
-            cc_alpha = alpha.reshape(-1).float().contiguous()
             cc_beta = beta.reshape(-1).float().contiguous()
+            cc_alpha = (
+                torch.as_tensor(alpha, device=cc_beta.device, dtype=cc_beta.dtype)
+                .reshape(-1)
+                .expand_as(cc_beta)
+                .contiguous()
+            )
         else:
             cc_alpha = torch.empty(0, dtype=torch.float32, device=device)
             cc_beta = torch.empty(0, dtype=torch.float32, device=device)
@@ -390,8 +393,7 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
         # decode / mid / prefill regime for _fused_norm_residual_config.
         m_bucket = 0 if M <= 256 else (1 if M <= 2048 else 2)
         residual_gate_channel_wise = (
-            self._use_residual_gate
-            and self._residual_add.gate.numel() == self._hidden_size
+            self._use_residual_gate and self._cc_alpha.numel() == self._hidden_size
         )
 
         num_warps, num_stages, extra = _fused_norm_residual_config(
