@@ -30,6 +30,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.kernels.ops.attention.score_mod import alibi_score_mod
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.layernorm import RMSNorm
@@ -49,9 +50,15 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.runtime_context import attention_backends, get_parallel
-from sglang.srt.utils import is_npu, is_xpu
+from sglang.srt.runtime_context import (
+    attention_backends,
+    get_device,
+    get_parallel,
+    get_spec,
+)
+from sglang.srt.utils import is_cuda, is_npu, is_xpu
 
+_is_cuda = is_cuda()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
 
@@ -171,18 +178,43 @@ class BaiChuanAttention(nn.Module):
             prefix=add_prefix("attn", prefix),
         )
 
+        self.attn_kwargs = {}
         # Create the alibi slopes and slice them.
         if self.position_embedding == "ALIBI":
+            exec_device = get_device().device
+            use_cuda_alibi = _is_cuda and (
+                exec_device is None or exec_device.startswith("cuda")
+            )
             tp_rank = get_parallel().tp_rank
             head_start = tp_rank * self.num_heads
             head_end = (tp_rank + 1) * self.num_heads
-            alibi_slopes = _get_alibi_slopes(self.total_num_heads)
-            alibi_slopes = alibi_slopes[head_start:head_end]
-            self.alibi_slopes = torch.tensor(
-                alibi_slopes,
-                dtype=torch.float32 if _is_xpu else dtype,
-                device="npu" if _is_npu else "xpu" if _is_xpu else "cuda",
+            alibi_slopes = _get_alibi_slopes(self.total_num_heads)[head_start:head_end]
+            slope_device = (
+                "npu" if _is_npu else "xpu" if _is_xpu else exec_device or "cuda"
             )
+            self.alibi_slopes = alibi_slopes.to(
+                dtype=torch.float32 if (_is_xpu or use_cuda_alibi) else dtype,
+                device=slope_device,
+            )
+            if _is_npu or (_is_xpu and set(attention_backends()) == {"intel_xpu"}):
+                # On XPU only intel_xpu reads slopes; triton, the default, takes no extra kwargs.
+                self.attn_kwargs["slopes"] = self.alibi_slopes
+            elif use_cuda_alibi:
+                spec = get_spec()
+                spec_algo = (spec.speculative_algorithm or "").upper()
+                if spec_algo == "NGRAM":
+                    raise NotImplementedError(
+                        "Baichuan ALiBi on CUDA does not support NGRAM speculative decoding."
+                    )
+                if spec_algo not in ("", "NONE") and spec.speculative_eagle_topk != 1:
+                    raise NotImplementedError(
+                        "Baichuan ALiBi on CUDA does not support branched speculative "
+                        f"verification (speculative_algorithm={spec.speculative_algorithm!r}, "
+                        f"speculative_eagle_topk={spec.speculative_eagle_topk!r}); "
+                        "use linear verification with speculative_eagle_topk=1."
+                    )
+                self.attn_kwargs["score_mod"] = alibi_score_mod
+                self.attn_kwargs["aux_tensors"] = [self.alibi_slopes.view(1, 1, -1)]
         else:
             self.rotary_emb = get_rope(
                 self.head_dim,
@@ -190,13 +222,6 @@ class BaiChuanAttention(nn.Module):
                 max_position=self.max_position_embeddings,
                 base=self.rope_theta,
             )
-
-        self.attn_kwargs = {}
-        if self.position_embedding == "ALIBI" and (
-            _is_npu or (_is_xpu and set(attention_backends()) == {"intel_xpu"})
-        ):
-            # On XPU only intel_xpu reads slopes; triton, the default, takes no extra kwargs.
-            self.attn_kwargs["slopes"] = self.alibi_slopes
 
     def forward(
         self,

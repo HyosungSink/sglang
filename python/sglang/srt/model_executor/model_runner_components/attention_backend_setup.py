@@ -213,12 +213,35 @@ def resolve_attention_backend_strs(
     return ResolvedAttentionBackendStr(prefill=prefill, decode=decode)
 
 
+def _require_alibi_triton_backend(
+    model_runner: ModelRunner, resolved: ResolvedAttentionBackendStr
+) -> None:
+    if not (
+        get_platform().is_cuda
+        and (model_runner.device or "").startswith("cuda")
+        and getattr(model_runner.model_config, "use_alibi", False)
+    ):
+        return
+    if resolved.prefill != "triton" or resolved.decode != "triton":
+        raise NotImplementedError(
+            "Baichuan ALiBi on CUDA only supports the 'triton' attention "
+            f"backend, got prefill={resolved.prefill!r}, decode={resolved.decode!r}."
+        )
+    if model_runner.is_draft_worker and get_spec().speculative_draft_window_size:
+        raise NotImplementedError(
+            "Baichuan ALiBi draft on CUDA does not support "
+            "--speculative-draft-window-size because compacted draft KV "
+            "indices do not preserve logical ALiBi positions."
+        )
+
+
 def _build_resolved_backend(
     *,
     model_runner: ModelRunner,
     resolved: ResolvedAttentionBackendStr,
     init_new_workspace: bool,
 ) -> AttentionBackend:
+    _require_alibi_triton_backend(model_runner, resolved)
     if resolved.is_draft_override:
         attn_backend = attn_backend_wrapper(
             model_runner,
