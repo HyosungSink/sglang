@@ -11,6 +11,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <limits>
 
 namespace sglang {
 
@@ -243,6 +244,15 @@ struct RotaryEmbeddingKernel {
           "query, key and positions must have the same batch_size and seq_len");
     }
 
+    int64_t rot_dim = cos_sin_cache.size(1);
+    RuntimeCheck(
+        rot_dim > 0 && rot_dim % 2 == 0 && rot_dim <= head_size && rot_dim <= std::numeric_limits<int>::max(),
+        "rot_dim (",
+        rot_dim,
+        ") must be positive, even, <= head_size (",
+        head_size,
+        "), and <= INT_MAX");
+
     // Make sure head_size is valid for query and key
     // hidden_size = num_heads * head_size
     int query_hidden_size = query.numel() / num_tokens;
@@ -254,8 +264,6 @@ struct RotaryEmbeddingKernel {
     int num_heads = query_hidden_size / head_size;
     int num_kv_heads = key.has_value() ? key_hidden_size / head_size : num_heads;
     RuntimeCheck(num_heads % num_kv_heads == 0);
-
-    int rot_dim = cos_sin_cache.size(1);
     int seq_dim_idx = positions_ndim - 1;
     int64_t query_stride = query.stride(seq_dim_idx);
     int64_t key_stride = key.has_value() ? key.value().stride(seq_dim_idx) : 0;
@@ -280,7 +288,7 @@ struct RotaryEmbeddingKernel {
           query.data_ptr(),
           key.has_value() ? key.value().data_ptr() : nullptr,
           cos_sin_cache.data_ptr(),
-          rot_dim,
+          static_cast<int>(rot_dim),
           query_stride,
           key_stride,
           head_stride,
@@ -297,7 +305,7 @@ struct RotaryEmbeddingKernel {
           query.data_ptr(),
           key.has_value() ? key.value().data_ptr() : nullptr,
           cos_sin_cache.data_ptr(),
-          rot_dim,
+          static_cast<int>(rot_dim),
           query_stride,
           key_stride,
           head_stride,

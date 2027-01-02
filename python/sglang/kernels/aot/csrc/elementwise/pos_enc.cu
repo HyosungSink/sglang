@@ -5,6 +5,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/all.h>
 
+#include <limits>
 #include <type_traits>
 
 #include "utils.h"
@@ -155,6 +156,15 @@ void rotary_embedding(
         "query, key and positions must have the same batch_size and seq_len");
   }
 
+  int64_t rot_dim = cos_sin_cache.size(1);
+  TORCH_CHECK(
+      rot_dim > 0 && rot_dim % 2 == 0 && rot_dim <= head_size && rot_dim <= std::numeric_limits<int>::max(),
+      "rot_dim (",
+      rot_dim,
+      ") must be positive, even, <= head_size (",
+      head_size,
+      "), and <= INT_MAX");
+
   // Make sure head_size is valid for query and key
   // hidden_size = num_heads * head_size
   int query_hidden_size = query.numel() / num_tokens;
@@ -166,8 +176,6 @@ void rotary_embedding(
   int num_heads = query_hidden_size / head_size;
   int num_kv_heads = key.has_value() ? key_hidden_size / head_size : num_heads;
   TORCH_CHECK(num_heads % num_kv_heads == 0);
-
-  int rot_dim = cos_sin_cache.size(1);
   int seq_dim_idx = positions_ndim - 1;
   int64_t query_stride = query.stride(seq_dim_idx);
   int64_t key_stride = key.has_value() ? key->stride(seq_dim_idx) : 0;
@@ -190,7 +198,7 @@ void rotary_embedding(
             query.data_ptr<scalar_t>(),
             key.has_value() ? key->data_ptr<scalar_t>() : nullptr,
             cache_ptr,
-            rot_dim,
+            static_cast<int>(rot_dim),
             query_stride,
             key_stride,
             head_stride,
@@ -203,7 +211,7 @@ void rotary_embedding(
             query.data_ptr<scalar_t>(),
             key.has_value() ? key->data_ptr<scalar_t>() : nullptr,
             cache_ptr,
-            rot_dim,
+            static_cast<int>(rot_dim),
             query_stride,
             key_stride,
             head_stride,
